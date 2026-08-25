@@ -6,7 +6,7 @@ readme = "README.md"
 authors = [
     { name = "Nick Boyd", email = "nick@escalante.bio" }
 ]
-requires-python = "==3.12.*"
+requires-python = ">=3.12.*"
 dependencies = [
     "dm-haiku>=0.0.13",
     "esm2quinox>=0.1.0",
@@ -14,7 +14,6 @@ dependencies = [
     "gemmi>=0.6.5",
     "ipymolstar>=0.0.9",
     "jax>=0.8.1,<0.11",
-    "joltz",
     "marimo>=0.10.9",
     "matplotlib>=3.10.0",
     "ml-collections>=1.0.0",
@@ -24,17 +23,14 @@ dependencies = [
     "jablang",
     "torchvision>=v0.22.0",
     "equinox>=0.13.0",
-    "torch>=2.7.1",
+    "torch>=2.7.1,<2.12.0",
     "numpy>=2.1",
     "protenix",
     "httpx>=0.28.1",
-    "joltzgen",
     "polars>=1.37.1",
     "jopenfold3",
     "jproteina-complexa",
     "jpromera",
-    "boltz",
-    "boltzgen",
     "transformers",
     "accelerate",
     "safetensors",
@@ -48,6 +44,12 @@ esm = [
 opendde = [
     "jopendde",
     "opendde"
+]
+boltz = [
+    "joltz",
+    "joltzgen",
+    "boltz",
+    "boltzgen"
 ]
 
 
