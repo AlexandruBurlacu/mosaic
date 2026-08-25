@@ -89,7 +89,7 @@ jproteina-complexa = { git = "https://github.com/escalante-bio/jproteina-complex
 boltz = { git = "https://github.com/escalante-bio/boltz.git" }
 boltzgen = { git = "https://github.com/escalante-bio/boltzgen.git" }
 esmjfold2 = { git = "https://github.com/escalante-bio/esmjfold2.git" }
-esm = { git = "https://github.com/Biohub/esm.git" }
+esm = { git = "https://github.com/Biohub/esm.git@1b5207346e24728561e358af917ee3c590df695d" } # this is a temporary fix because the upstream dependency is breaking torch constraints
 jpromera = { git = "https://github.com/escalante-bio/jpromera.git"}
 jopendde = { git = "https://github.com/escalante-bio/jopendde.git" }
 opendde = { git = "https://github.com/escalante-bio/jopendde.git", subdirectory = "OpenDDE" }
