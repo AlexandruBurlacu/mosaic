@@ -41,10 +41,10 @@ esm = [
     "esmjfold2",
     "esm"
 ]
-opendde = [
-    "jopendde",
-    "opendde"
-]
+# opendde = [
+#     "jopendde",
+#     "opendde"
+# ]
 boltz = [
     "joltz",
     "joltzgen",
