@@ -97,6 +97,7 @@ boltz = { git = "https://github.com/escalante-bio/boltz.git" }
 boltzgen = { git = "https://github.com/escalante-bio/boltzgen.git" }
 esmjfold2 = { git = "https://github.com/escalante-bio/esmjfold2.git" }
 jpromera = { git = "https://github.com/escalante-bio/jpromera.git"}
+esm = { git = "https://github.com/Biohub/esm.git"}
 jopendde = { git = "https://github.com/escalante-bio/jopendde.git" }
 opendde = { git = "https://github.com/escalante-bio/jopendde.git", subdirectory = "OpenDDE" }
 
