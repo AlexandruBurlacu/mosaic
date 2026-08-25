@@ -33,16 +33,23 @@ dependencies = [
     "jopenfold3",
     "jproteina-complexa",
     "jpromera",
-    "jopendde",
-    "opendde",
     "boltz",
     "boltzgen",
-    "esmjfold2",
     "transformers",
-    "esm @ git+https://github.com/Biohub/esm.git@1b5207346e24728561e358af917ee3c590df695d", # this is a temporary fix because the upstream dependency is breaking torch constraints
     "accelerate",
     "safetensors",
 ]
+
+[project.optional-dependencies]
+esm = [
+    "esmjfold2",
+    "esm"
+]
+opendde = [
+    "jopendde",
+    "opendde"
+]
+
 
 [dependency-groups]
 dev = [
