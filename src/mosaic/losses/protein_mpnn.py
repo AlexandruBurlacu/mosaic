@@ -10,7 +10,7 @@ from jaxtyping import Array, Float, Int
 
 from ..common import TOKENS, LossTerm
 from ..proteinmpnn.mpnn import MPNN_ALPHABET, ProteinMPNN
-from .structure_prediction import StructureModelOutput
+from ..structure_prediction import StructureModelOutput
 
 
 def boltz_to_mpnn_matrix():
@@ -23,10 +23,10 @@ def boltz_to_mpnn_matrix():
 
 
 def _per_chain_residue_idx(asym_id, residue_idx):
-    """Mosaic per-chain residue indexing with a 100-residue gap.
+    """Convert global residue indices to per-chain indices offset by 100 per chain.
 
-    Adjusts global residue indices to be per-chain, then offsets each chain
-    by 100 to match ProteinMPNN's training convention. Hardcodes 16 max chains.
+    ProteinMPNN was trained with this offset between chains. At most 16 chains
+    are supported.
     """
     chain_lengths = (asym_id[:, None] == jnp.arange(16)[None]).sum(-2)
     res_idx_adjustment = jnp.cumsum(chain_lengths, -1) - chain_lengths
@@ -228,8 +228,6 @@ class ProteinMPNNLoss(LossTerm):
 
         return -binder_ll, {"protein_mpnn_ll": binder_ll}
 
-# TODO: implement autoregressive sampling
-# for now though the jacobi method converges quickly enough
 def inverse_fold(
     mpnn: ProteinMPNN,
     binder_length: int,
@@ -238,7 +236,21 @@ def inverse_fold(
     key,
     jacobi_iterations: int = 10,
     bias: Float[Array, "N 20"] | None = None,
+    decoding_order: Float[Array, " T"] | None = None,
 ):
+    """Sample the first `binder_length` residues of `output`'s complex from ProteinMPNN at
+    temperature `temp`, given the rest of the complex.
+
+    With the Gumbel noise fixed, each Jacobi iteration takes `argmax(logits + temp *
+    gumbel)` at every binder position, which settles one more position in decoding order.
+    After as many iterations as there are binder positions, the result is exactly an
+    autoregressive sample; fewer suffice when `bias` pins some of them, which then settle
+    in the first iteration.
+
+    `bias` is added to the binder's logits. `decoding_order` gives each residue of the
+    complex a rank, lowest decoded first; by default the target comes first and the binder
+    follows in a random order."""
+    k_encode, k_order, k_gumbel, k_init = jax.random.split(key, 4)
     coords = output.backbone_coordinates
 
     total_length = output.full_sequence.shape[0]
@@ -251,14 +263,15 @@ def inverse_fold(
         mask=mpnn_mask,
         residue_idx=residue_idx,
         chain_encoding_all=output.asym_id,
-        key=key,
+        key=k_encode,
     )
 
-    decoding_order = (
-        jax.random.uniform(key, shape=(total_length,)).at[:binder_length].add(2.0)
-    )
+    if decoding_order is None:
+        decoding_order = (
+            jax.random.uniform(k_order, shape=(total_length,)).at[:binder_length].add(2.0)
+        )
 
-    gumbel = jax.random.gumbel(key, (binder_length, 20))
+    gumbel = jax.random.gumbel(k_gumbel, (binder_length, 20))
 
     def seq_to_logits(sequence: Int[Array, " N"]):
         full_sequence = output.full_sequence.at[:binder_length].set(
@@ -278,7 +291,7 @@ def inverse_fold(
 
         return logits[:binder_length] @ boltz_to_mpnn_matrix().T
 
-    sequence = jax.random.randint(key = key, minval=0, maxval=20, shape=binder_length)
+    sequence = jax.random.randint(k_init, minval=0, maxval=20, shape=binder_length)
 
     def step(sequence, _):
         logits = seq_to_logits(sequence)
@@ -338,25 +351,13 @@ class InverseFoldingSequenceRecovery(LossTerm):
 
 
 class AllResiduePLLLoss(LossTerm):
-    """Negative mean per-residue MPNN pseudo-log-likelihood over the binder.
+    """Negative mean ProteinMPNN pseudo-log-likelihood of the binder.
 
-    For each binder position `i`, the decoder is run with `i` placed last in
-    the autoregressive order so it conditions on every other residue (target
-    chain + all other binder positions). The resulting log-probability
-    distribution at `i` is mapped back to the 20-letter mosaic alphabet and
-    dotted with `sequence[i]` — the PSSM-weighted conditional log-likelihood.
-    The loss is the negative mean over binder positions.
-
-    The encoder runs once. The decoder runs `binder_length` times via
-    `jax.lax.map(..., batch_size=chunk_size)` with `jax.checkpoint`, so peak
-    memory is bounded at one chunk's worth of activations.
-
-    Decoding-order trick: a uniform base order in `[0, 1)` is offset by
-    `+2.0` on binder positions (floats them past the target) and then the
-    target position is set to `4.0` so it decodes strictly last.
-
-    `chunk_size` controls how many binder positions' decoder calls are
-    vmapped together inside `jax.lax.map`. Larger = faster, more memory.
+    For each binder position `i`, the decoder runs with `i` decoded last, so it
+    conditions on the target and every other binder residue. Its log-probabilities
+    at `i` are dotted with `sequence[i]`. The encoder runs once, and the decoder calls
+    are batched `chunk_size` positions at a time and checkpointed, so a larger
+    `chunk_size` is faster but uses more memory.
     """
 
     mpnn: ProteinMPNN
@@ -376,7 +377,6 @@ class AllResiduePLLLoss(LossTerm):
         mpnn_mask = jnp.ones(total_length, dtype=jnp.int32)
         residue_idx = _per_chain_residue_idx(output.asym_id, output.residue_idx)
 
-        # Full sequence in MPNN tokens: target from output, binder from current PSSM.
         full_seq = output.full_sequence.at[:binder_length].set(sequence)
         sequence_mpnn = full_seq @ b2m
 

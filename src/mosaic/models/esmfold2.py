@@ -1,708 +1,537 @@
-"""ESMFold2 backend for mosaic structure prediction.
+"""ESMFold2 backend running on jfold.
 
-Factories come in two families, each in a `Fast` (no MSA encoder, default for
-design) and `Full` (MSA-conditioned, for target prediction) variant:
+Inputs are featurized with `jfold.featurize`, and the forward pass uses jfold's converted
+ESMFold2 and ESMC weights from `jfold.pretrained`. `esmfold2_fast` has no MSA encoder and is
+the default for design.
 
-- Release: `ESMFold2Fast()`, `ESMFold2Full()`.
-- Experimental (AF3-style: LM added once to `z_init` outside the trunk loop,
-  slimmer confidence head): `ESMFold2ExperimentalFast()`,
-  `ESMFold2ExperimentalFull()`, plus `...2025()` variants on the 2025-cutoff
-  checkpoints and the `base{300M,600M,6B}` training-step sweep via
-  `ESMFold2ExperimentalFastBase(size, steps)` / `...Fast300M()` / `...Fast600M()`
-  / `...Fast6B()` — lighter design models with non-functional confidence heads
-  (validate with a full model).
-
-All expose mosaic's standard `StructurePredictionModel` interface; recycling
-(`recycling_steps`) and diffusion (`sampling_steps`) counts are per-call knobs
-on `build_loss` / `build_multisample_loss` / `predict`, defaulting to the
-module globals
-`_DEFAULT_NUM_LOOPS` / `_DEFAULT_NUM_SAMPLING_STEPS`.
-
-See `mosaic.losses.esmfold2` for the soft-sequence ESMC plumbing this
-wrapper relies on.
+ESMC's hidden states are computed once at featurization, with designed positions given to
+ESMC as X. For binder design, `set_sequence` rebuilds the binder's atoms and ESMC states
+from `argmax(sequence)`, so the atoms the trunk sees match the current sequence. Only
+protein chains of the 20 amino acids and X are supported, without templates.
 """
 
-from __future__ import annotations
-
 import dataclasses
-import gc
-import hashlib
+import functools
 
 import equinox as eqx
-import gemmi
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jaxtyping import Array, Float, Int
+from equinox.nn import Identity
+from jaxtyping import Array, Float, Int, PRNGKeyArray
+from jfold import pretrained
+from jfold.blocks.atoms import mean_atoms_to_tokens
+from jfold.blocks.inputs import probabilities
+from jfold.featurize import System
+from jfold.featurize.views import esmfold2 as view
+from jfold.model import StructureModel
+from jfold.models import esmfold2 as jesm
+from jfold.models.esmfold2 import ESMC, RecyclingPairTrunk, TrackedMSA
+from jfold.nn import Dropout
+from jfold.slots import Features as JFeatures
 
-import esmjfold2
-from esmjfold2 import Features
-from esmjfold2.esmc import ESMC
-from esmjfold2.experimental import ESMFold2Experimental as JaxESMFold2Experimental
-from esmjfold2.model import ESMFold2 as JaxESMFold2Release
-from esmjfold2.structure_output import output_to_mmcif
-
-from mosaic.losses.esmfold2 import (
-    NUM_RES_TYPES,
-    ESMFold2Loss,
-    EsmFold2FeaturePack,
-    _residue_atom_templates,
-    build_atom37_scaffolding,
-    distogram_bin_centers,
-    forward_with_pssm,
-    precompute_target_lm_hidden,
-)
-from mosaic.common import TOKENS
 from mosaic.cache import cache_dir
-from mosaic.losses.structure_prediction import IPTMLoss
+from mosaic.common import TOKENS
+from mosaic.models.jfold_featurize import (
+    check_chains,
+    jfold_system,
+    residue_type_features,
+)
 from mosaic.structure_prediction import (
-    PolymerType,
-    StructurePrediction,
-    StructurePredictionModel,
+    ATOM37_INDEX,
+    Atom37,
+    DiffusionStructurePredictionModel,
     TargetChain,
+    TokenInfo,
+    Trunk,
+    scatter_atom37,
 )
 
-JaxESMFold2 = JaxESMFold2Release | JaxESMFold2Experimental
+DESIGN_RECYCLING_STEPS = 4
+# Defaults for `predict` match upstream `fold`: 20 recycles, 0.3 language-model dropout
+# and 200 sampling steps.
+INFERENCE_RECYCLING_STEPS = 21
+UPSTREAM_SAMPLING_STEPS = 200
+LM_DROPOUT = 0.3
+# Upstream reads at most this many sequences from each a3m file.
+MSA_MAX_SEQUENCES = 8192
+NUM_CLASSES = 33  # ESMFold2's residue classes
+MAX_ATOMS = 14  # atom slots per binder residue, enough for Trp
+
+# ESMFold2 classes as a `[20, 33]` one-hot, and ESMC token ids, in `TOKENS` order.
+RES_TYPE = np.eye(NUM_CLASSES, dtype=np.float32)[[view.TOKEN[c] for c in TOKENS]]
+ESMC_ID = np.array([view.ESMC_TOKEN[c] for c in TOKENS])
+
+# Features the model does not use: ESMC's inputs, which are replaced by
+# `lm_hidden_states`, and training targets.
+_UNREAD = (
+    "input_ids",
+    "lm_input_ids",
+    "lm_sequence_id",
+    "lm_positions",
+    "frames_idx",
+    "gt_coords",
+    "is_resolved",
+    "disto_cond",
+    "disto_cond_mask",
+    "pocket_feature",
+)
+# Per-atom features that are rebuilt for the binder during design.
+_ATOM_FIELDS = ("ref_pos", "ref_element", "ref_charge", "ref_atom_name_chars")
 
 
-_DEFAULT_NUM_LOOPS = 3
-_DEFAULT_NUM_SAMPLING_STEPS = 14
-_DEFAULT_MSA_SERVER = "https://api.colabfold.com"
+class ESMFold2Features(eqx.Module):
+    """ESMFold2 input features.
+
+    `features` is jfold's feature dict plus ESMC's per-token hidden states
+    (`lm_hidden_states`, shape `[T, layers, D]`). `atom37_slot` is each atom's atom37 index,
+    or -1. For binder design, `residue_atoms` holds the atoms of every amino acid so that
+    `set_sequence` can rebuild the binder, which is the first chain."""
+
+    features: dict[str, Array]
+    atom37_slot: Int[Array, " A"]
+    residue_atoms: dict[str, Array] | None = None
 
 
-def _fetch_msa(sequence: str, max_sequences: int = 8192):
-    """Query the ColabFold MSA server (via boltz's MMseqs2 client) for an a3m
-    and return an `esm.utils.msa.MSA`. Cached by sequence hash under
-    `MOSAIC_CACHE_DIR/msa` so repeated featurizations skip the network.
-    """
-    from boltz.data.msa.mmseqs2 import run_mmseqs2
-    from esm.utils.msa import MSA
-
-    msa_cache = cache_dir() / "msa"
-    msa_cache.mkdir(parents=True, exist_ok=True)
-    seq_hash = hashlib.sha256(sequence.encode("utf-8")).hexdigest()[:16]
-    a3m_path = msa_cache / f"{seq_hash}.a3m"
-
-    if not a3m_path.exists():
-        tmp_prefix = msa_cache / seq_hash
-        result = run_mmseqs2(
-            [sequence],
-            prefix=str(tmp_prefix),
-            use_env=True,
-            use_filter=True,
-            use_pairing=False,
-            host_url=_DEFAULT_MSA_SERVER,
+def _designed_system(
+    chains: list[TargetChain], design_char: str | None, design_geometry: str
+) -> System:
+    """Build a jfold `System` with every `design_char` residue set to `design_geometry`."""
+    system = jfold_system(chains)
+    if design_char is None:
+        return system
+    return System(
+        tuple(
+            dataclasses.replace(
+                c, sequence=c.sequence.replace(design_char, design_geometry)
+            )
+            for c in system.chains
         )
-        # run_mmseqs2 returns either list[str] or tuple of lists depending on
-        # version; unwrap defensively.
-        a3m_strings = result[0] if isinstance(result, tuple) else result
-        a3m_path.write_text(a3m_strings[0])
-
-    return MSA.from_a3m(
-        path=str(a3m_path), remove_insertions=True, max_sequences=max_sequences
     )
 
 
-def _load_pretrained(
-    checkpoint: str,
-    *,
-    experimental: bool = False,
-    dtype=None,
-) -> tuple[JaxESMFold2, ESMC]:
-    """Load ESMFold2 + ESMC from a HuggingFace checkpoint and convert to JAX.
-
-    ``experimental=True`` selects the ``ESMFold2ExperimentalModel`` torch class
-    (its ``from_pretrained`` takes no ``esmc_precision``). ESMC is cast to fp32
-    for conversion either way. Converts from the HF torch checkpoint via the
-    Biohub ``transformers``/``esm`` forks (both are dependencies).
-    """
-    import torch
-
-    if experimental:
-        from transformers.models.esmfold2.modeling_esmfold2_experimental import (
-            ESMFold2ExperimentalModel as TorchModelCls,
-        )
-        kwargs = dict(load_esmc=True, dtype=dtype or torch.float32)
-    else:
-        from transformers.models.esmfold2.modeling_esmfold2 import (
-            ESMFold2Model as TorchModelCls,
-        )
-        kwargs = dict(
-            load_esmc=True,
-            dtype=dtype or torch.float32,
-            esmc_precision="bf16",
-        )
-
-    torch_model = TorchModelCls.from_pretrained(
-        checkpoint, cache_dir=cache_dir() / "huggingface", **kwargs
-    ).eval()
-    torch_model._esmc = torch_model._esmc.to(dtype=torch.float32)
-    if hasattr(torch_model, "_esmc_fp8"):
-        torch_model._esmc_fp8 = False
-
-    eqx_esmc = esmjfold2.from_torch(torch_model._esmc)
-    eqx_trunk = esmjfold2.from_torch(torch_model)
-
-    del torch_model
-    gc.collect()
-    return eqx_trunk, eqx_esmc
+def atom37_slots(f: dict[str, np.ndarray]) -> np.ndarray:
+    """Return each atom's atom37 index in the feature dict `f`, or -1 if it has none."""
+    names = [
+        "".join(chr(c + 32) for c in chars).strip()
+        for chars in f["ref_atom_name_chars"]
+    ]
+    slots = [ATOM37_INDEX.get(name, -1) for name in names]
+    return np.where(f["atom_attention_mask"], slots, -1).astype(np.int32)
 
 
-def _featurize(
+@eqx.filter_jit
+def esmc_states(
+    esmc: ESMC,
+    ids: Int[Array, " L"],
+    sequence_id: Int[Array, " L"],
+    positions: Int[Array, " T"],
+) -> Float[Array, "T layers D"]:
+    """Run ESMC on `ids` and return its hidden states at each token's `positions`.
+
+    `sequence_id` gives the chain of each id."""
+    tokens = jax.nn.one_hot(ids, esmc.embed.weight.shape[1])
+    hidden = esmc(tokens, sequence_id, jnp.ones(ids.shape, bool))
+    return jesm.token_hidden_states(hidden, positions)
+
+
+def featurize(
+    esmc: ESMC,
     chains: list[TargetChain],
     *,
     design_char: str | None = None,
     design_geometry: str = "G",
-):
-    """Build esmjfold2 features + chain_infos + design positions via the builder.
+) -> ESMFold2Features:
+    """Featurize `chains`.
 
-    Each chain is a real protein chain — except any residue equal to
-    ``design_char`` marks a *designed* position. Designed residues are handed to
-    the builder as ``design_geometry`` ("A" → N/CA/C/O/CB; "G" → N/CA/C/O) so the
-    trunk gets a clean placeholder backbone there, rather than the degenerate
-    atom-tokenized geometry of a literal "X". Every *non*-designed residue keeps
-    its real identity, so it gets correct full-atom geometry and real res_type.
-
-    Returns ``(raw_features, chain_infos, design_positions)`` where
-    ``design_positions`` is the token-index array of the designed residues (used
-    by the caller to blank them to UNK for the LM and to inject/score the design
-    PSSM). ``design_char=None`` is the pure real-chain case → no design positions.
-    Token indices assume one token per (standard/placeholder) residue, chains
-    concatenated in order — the codebase-wide convention.
-    """
-    from esm.models.esmfold2 import (
-        ESMFold2InputBuilder,
-        ProteinInput,
-        StructurePredictionInput,
+    Residues equal to `design_char` are designed positions. They are built as
+    `design_geometry` residues and given to ESMC as X."""
+    check_chains(chains, "ESMFold2", templates=False, also=design_char or "")
+    system = _designed_system(chains, design_char, design_geometry)
+    f = view.features(system, max_sequences=MSA_MAX_SEQUENCES)
+    designed = np.array([c == design_char for chain in chains for c in chain.sequence])
+    lm = view.lm_inputs(
+        f["asym_id"], np.where(designed, view.ESMC_TOKEN["X"], f["input_ids"])
+    )
+    states = esmc_states(
+        esmc, lm["lm_input_ids"], lm["lm_sequence_id"], lm["lm_positions"]
+    )
+    arrays = {k: jnp.asarray(v) for k, v in f.items() if k not in _UNREAD}
+    return ESMFold2Features(
+        features=arrays | {"lm_hidden_states": states},
+        atom37_slot=jnp.asarray(atom37_slots(f)),
     )
 
-    proteins: list = []
-    chain_letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    design_positions: list[int] = []
-    offset = 0
-    for i, c in enumerate(chains):
-        if c.polymer_type != PolymerType.PROTEIN:
-            raise NotImplementedError(
-                "ESMFold2 wrapper currently supports protein chains only; got "
-                f"{c.polymer_type}"
-            )
-        if c.template_chain is not None:
-            raise NotImplementedError(
-                "ESMFold2 wrapper does not support template chains."
-            )
-        seq = c.sequence
-        if design_char is not None and design_char in seq:
-            design_positions.extend(
-                offset + j for j, ch in enumerate(seq) if ch == design_char
-            )
-            # Hand the builder a clean placeholder backbone at designed
-            # positions (the trunk reads geometry here; res_type is overwritten
-            # by the PSSM and input_ids is blanked to UNK downstream).
-            seq = seq.replace(design_char, design_geometry)
-        # The Fast checkpoint has no MSA encoder but still uses query row 0 as
-        # the `profile` aggregate, so passing the MSA through is correct in
-        # both modes.
-        msa = _fetch_msa(c.sequence) if c.use_msa else None
-        proteins.append(
-            ProteinInput(id=chain_letters[i], sequence=seq, msa=msa)
-        )
-        offset += len(c.sequence)
 
-    spi = StructurePredictionInput(sequences=proteins)
-    builder = ESMFold2InputBuilder()
-    raw_features, chain_infos = builder.prepare_input(spi)
+@functools.cache
+def residue_atoms() -> dict[str, np.ndarray]:
+    """Return the atom features of each of the 20 amino acids, featurized alone.
 
-    # Note: we intentionally do NOT re-stamp the binder `token_bonds` block.
-    # A standard-residue placeholder ("A"/"G") leaves it empty (chain
-    # connectivity is implicit via residue_index, exactly as for a real chain
-    # and as the target_only reprediction sees it).
-
-    return raw_features, chain_infos, np.array(design_positions, dtype=np.int64)
+    Each amino acid has `MAX_ATOMS` slots with its real atoms first. The result also holds
+    the atom mask, the atom37 indices and the index of each residue's distogram atom."""
+    singles = residue_type_features(view.features).values()
+    atoms = {
+        k: np.stack([f[k][:MAX_ATOMS] for f in singles])
+        for k in (*_ATOM_FIELDS, "atom_attention_mask")
+    }
+    atoms["atom37_slot"] = np.stack([atom37_slots(f)[:MAX_ATOMS] for f in singles])
+    atoms["distogram_atom_idx"] = np.array(
+        [f["distogram_atom_idx"][0] for f in singles]
+    )
+    return atoms
 
 
-def _build_pack(
-    esmc: ESMC,
-    raw: dict,
+def set_binder_sequence(
+    f: dict[str, Array], sequence: Float[Array, "N 20"]
+) -> dict[str, Array]:
+    """Set the residue classes and MSA query row of the binder, the first `N` tokens.
+
+    The binder's columns in the other MSA rows are masked, so its MSA profile equals
+    `sequence`."""
+    n = sequence.shape[0]
+    soft = sequence @ RES_TYPE
+    return f | {
+        "res_type": probabilities(f["res_type"], NUM_CLASSES).at[:n].set(soft),
+        "msa": probabilities(f["msa"], NUM_CLASSES).at[0, :n].set(soft),
+        "msa_attention_mask": f["msa_attention_mask"].at[1:, :n].set(False),
+    }
+
+
+def refresh_binder_atoms(
+    f: dict[str, Array],
+    atom37_slot: Int[Array, " A"],
+    atoms: dict[str, Array],
+    residues: Int[Array, " N"],
+) -> tuple[dict[str, Array], Int[Array, " A"]]:
+    """Replace the binder's atoms by those of amino acids `residues`.
+
+    The binder's `N` tokens have `MAX_ATOMS` atom slots each in `f`, and `atoms` comes from
+    `residue_atoms`. The new binder atoms are packed at the front, followed by the target's
+    atoms and then padding. Shapes are static, so this works under `jit`. Return the new
+    features and atom37 indices."""
+    n = residues.shape[0]
+    allocated = n * MAX_ATOMS
+    num_atoms = f["ref_pos"].shape[0]
+    count = atoms["atom_attention_mask"][residues].sum(-1)
+    first = jnp.cumsum(count) - count
+    local = jnp.arange(MAX_ATOMS)
+    binder_slot = jnp.where(local < count[:, None], first[:, None] + local, num_atoms)
+    binder_slot = binder_slot.reshape(-1)  # unused slots point past the end
+    target_slot = count.sum() + jnp.arange(num_atoms - allocated)
+
+    def pack(binder, current, fill=0):
+        binder = binder.reshape(-1, *current.shape[1:]).astype(current.dtype)
+        packed = jnp.full_like(current, fill).at[binder_slot].set(binder, mode="drop")
+        return packed.at[target_slot].set(current[allocated:], mode="drop")
+
+    binder_token = jnp.repeat(jnp.arange(n), MAX_ATOMS)
+    real = count.sum() + f["atom_attention_mask"][allocated:].sum()
+    distogram_atom = jnp.concatenate(
+        [
+            first + atoms["distogram_atom_idx"][residues],
+            f["distogram_atom_idx"][n:] - allocated + count.sum(),
+        ]
+    )
+    refreshed = {k: pack(atoms[k][residues], f[k]) for k in _ATOM_FIELDS} | {
+        "atom_to_token": pack(binder_token, f["atom_to_token"]),
+        "ref_space_uid": pack(binder_token, f["ref_space_uid"]),
+        "atom_attention_mask": jnp.arange(num_atoms) < real,
+        "distogram_atom_idx": distogram_atom.astype(f["distogram_atom_idx"].dtype),
+    }
+    return f | refreshed, pack(atoms["atom37_slot"][residues], atom37_slot, fill=-1)
+
+
+def distogram_bin_centers(num_bins: int, max_distance: float) -> np.ndarray:
+    """Return the distogram bin centres in Å.
+
+    The bins are evenly spaced from 2 Å to `max_distance`, except for the experimental
+    checkpoints' 128 bins, which span 1 to 57 Å with evenly spaced inner edges from 2 to
+    52 Å."""
+    if num_bins == 128:
+        edges = np.concatenate([[1.0], np.linspace(2.0, 52.0, 127), [57.0]])
+    else:
+        edges = np.linspace(2.0, max_distance, num_bins + 1, dtype=np.float32)
+    return 0.5 * (edges[:-1] + edges[1:])
+
+
+def _configure(
+    model: StructureModel,
     *,
-    design_positions: np.ndarray,
-    unk_input_id: int,
-) -> EsmFold2FeaturePack:
-    features = Features.from_input_builder(raw)
-    target_lm = precompute_target_lm_hidden(
-        esmc,
-        input_ids=np.asarray(raw["input_ids"]),
-        asym_id=np.asarray(raw["asym_id"]),
-        residue_index=np.asarray(raw["residue_index"]),
-        mol_type=np.asarray(raw["mol_type"]),
-        token_attention_mask=np.asarray(raw["token_attention_mask"]),
-        design_positions=design_positions,
-        unk_input_id=unk_input_id,
+    lm_dropout: float,
+    msa_max_depth: int | None,
+    msa_column_mask_rate: float,
+    msa_profile: bool | None = None,
+) -> StructureModel:
+    """Return `model` with the given language-model dropout and MSA settings.
+
+    The dropout is also applied at inference. Release checkpoints apply it on every
+    recycling pass, experimental ones once before recycling. If `msa_profile` is None, the
+    checkpoint's own setting is kept."""
+    dropout = Dropout(lm_dropout, (), inference=False) if lm_dropout else Identity()
+    experimental = isinstance(model.trunk, RecyclingPairTrunk)
+    trunk_init = dataclasses.replace(
+        model.trunk_init,
+        msa_column_mask_rate=msa_column_mask_rate,
+        lm_dropout=dropout if experimental else None,
     )
-    atom37_idx, bb_idx = build_atom37_scaffolding(
-        ref_atom_name_chars=np.asarray(raw["ref_atom_name_chars"]),
-        atom_to_token=np.asarray(raw["atom_to_token"]),
-        atom_attention_mask=np.asarray(raw["atom_attention_mask"]),
-        n_tokens=int(features.res_type.shape[1]),
+    trunk = model.trunk if experimental else dataclasses.replace(model.trunk, lm_dropout=dropout)
+    msa = trunk.msa
+    if isinstance(msa, TrackedMSA):
+        msa = dataclasses.replace(msa, module=dataclasses.replace(msa.module, max_rows=msa_max_depth))
+    elif msa is not None:
+        msa = dataclasses.replace(msa, max_rows=msa_max_depth)
+    input_embedder = model.input_embedder
+    if msa_profile is not None:
+        input_embedder = dataclasses.replace(input_embedder, msa_profile=msa_profile)
+    return dataclasses.replace(
+        model,
+        input_embedder=input_embedder,
+        trunk_init=trunk_init,
+        trunk=dataclasses.replace(trunk, msa=msa),
     )
-    return EsmFold2FeaturePack(
-        features=features,
-        target_lm_hidden=target_lm,
-        atom37_idx=jnp.asarray(atom37_idx, dtype=jnp.int32),
-        backbone_atom_idx=jnp.asarray(bb_idx, dtype=jnp.int32),
-    )
 
 
-class ESMFold2(StructurePredictionModel):
-    """ESMFold2 wrapped behind mosaic's structure-prediction interface.
+class ESMFold2(DiffusionStructurePredictionModel[ESMFold2Features]):
+    """ESMFold2 with the language-model dropout and sampler of upstream `fold`.
 
-    Public construction: use the `ESMFold2Fast()` / `ESMFold2Full()` factories
-    rather than `__init__` directly — those handle checkpoint download +
-    alphabet probing.
-    """
+    Each trunk pass is rematerialized to save memory."""
 
-    esmf: JaxESMFold2
-    esmc: ESMC
-    res_type_perm: Float[Array, "20 33"]
-    distogram_bins: Float[Array, " Bins"]
-    # ESMC input-id for each mosaic-20 residue (LM re-encoding).
-    esmc_token_of_aa: Int[Array, "20"]
-    unk_input_id: int = eqx.field(static=True)
+    remat_steps = True
+    upstream_sampling_steps = UPSTREAM_SAMPLING_STEPS
 
-    def _check_msa_compat(self, chains: list[TargetChain]) -> None:
-        # The Fast checkpoint has no MSA encoder; an MSA would put its
-        # `profile` aggregate off-distribution, so refuse rather than
-        # silently produce bad predictions.
-        if self.esmf.msa_encoder is None and any(c.use_msa for c in chains):
+    model: StructureModel  # includes ESMC as `model.trunk_init.esmc`
+    design_recycling_steps: int = eqx.field(static=True)
+    inference_recycling_steps: int = eqx.field(static=True)
+    backprop_all_passes: bool = eqx.field(static=True)
+
+    def __init__(
+        self,
+        model: StructureModel,
+        *,
+        lm_dropout: float = LM_DROPOUT,
+        msa_max_depth: int | None = 1024,
+        msa_column_mask_rate: float = 0.0,
+        msa_profile: bool | None = None,
+        design_recycling_steps: int = DESIGN_RECYCLING_STEPS,
+        inference_recycling_steps: int = INFERENCE_RECYCLING_STEPS,
+        backprop_all_passes: bool = True,
+    ):
+        """Wrap a converted ESMFold2 model that includes ESMC.
+
+        Use `ESMFold2.fast()` and the other class methods to load released checkpoints.
+
+        `lm_dropout` is the dropout rate on the language-model pair features. As in
+        upstream `fold`, it is also applied at inference, and 0 disables it.
+        `msa_max_depth` is the number of MSA rows sampled per trunk pass, always including
+        the query. If it is None, all rows are used. `msa_column_mask_rate` is the fraction
+        of non-query MSA columns masked once per forward pass, which upstream `fold` sets
+        to 0.1. `msa_profile` sets whether the token features include the MSA profile and
+        deletion mean. If it is None, the checkpoint's own setting is used."""
+        self.model = _configure(
+            model,
+            lm_dropout=lm_dropout,
+            msa_max_depth=msa_max_depth,
+            msa_column_mask_rate=msa_column_mask_rate,
+            msa_profile=msa_profile,
+        )
+        self.design_recycling_steps = design_recycling_steps
+        self.inference_recycling_steps = inference_recycling_steps
+        self.backprop_all_passes = backprop_all_passes
+
+    @classmethod
+    def _release(cls, name: str, **settings) -> "ESMFold2":
+        """Load the `jfold.pretrained` checkpoint `name`, downloading it on first use."""
+        # Load on the CPU and then move to the accelerator. Loading ESMC-6B directly onto
+        # the accelerator fragments its memory pool, and later multi-GB allocations fail.
+        with jax.default_device(jax.devices("cpu")[0]):
+            model = pretrained.load(name, cache=cache_dir("jfold"))
+        model = eqx.filter_shard(model, jax.sharding.SingleDeviceSharding(jax.devices()[0]))
+        return cls(model, **settings)
+
+    @classmethod
+    def base(cls, **settings) -> "ESMFold2":
+        """Load ESMFold2, which has an MSA encoder. `settings` go to `__init__`."""
+        return cls._release("esmfold2", **settings)
+
+    @classmethod
+    def fast(cls, **settings) -> "ESMFold2":
+        """Load ESMFold2-Fast. `settings` go to `__init__`."""
+        return cls._release("esmfold2_fast", **settings)
+
+    @classmethod
+    def experimental(cls, **settings) -> "ESMFold2":
+        """Load ESMFold2-Experimental. `settings` go to `__init__`."""
+        return cls._release("esmfold2_experimental", **settings)
+
+    @classmethod
+    def experimental_cutoff2025(cls, **settings) -> "ESMFold2":
+        """Load ESMFold2-Experimental with a 2025 data cutoff."""
+        return cls._release("esmfold2_experimental_cutoff2025", **settings)
+
+    @classmethod
+    def experimental_fast(cls, **settings) -> "ESMFold2":
+        """Load ESMFold2-Experimental-Fast."""
+        return cls._release("esmfold2_experimental_fast", **settings)
+
+    @classmethod
+    def experimental_fast_cutoff2025(cls, **settings) -> "ESMFold2":
+        """Load ESMFold2-Experimental-Fast with a 2025 data cutoff."""
+        return cls._release("esmfold2_experimental_fast_cutoff2025", **settings)
+
+    @classmethod
+    def experimental_fast_base300m(cls, **settings) -> "ESMFold2":
+        """Load ESMFold2-Experimental-Fast built on ESMC-300M."""
+        return cls._release("esmfold2_experimental_fast_base300m", **settings)
+
+    @classmethod
+    def experimental_fast_base600m(cls, **settings) -> "ESMFold2":
+        """Load ESMFold2-Experimental-Fast built on ESMC-600M."""
+        return cls._release("esmfold2_experimental_fast_base600m", **settings)
+
+    @classmethod
+    def experimental_fast_base300m_confidence(cls, **settings) -> "ESMFold2":
+        """Load ESMFold2-Experimental-Fast on ESMC-300M with FastPLMs' confidence head."""
+        return cls._release("esmfold2_experimental_fast_base300m_confidence", **settings)
+
+    @classmethod
+    def experimental_fast_base600m_confidence(cls, **settings) -> "ESMFold2":
+        """Load ESMFold2-Experimental-Fast on ESMC-600M with FastPLMs' confidence head."""
+        return cls._release("esmfold2_experimental_fast_base600m_confidence", **settings)
+
+    @classmethod
+    def experimental_fast_base6b(cls, **settings) -> "ESMFold2":
+        """Load ESMFold2-Experimental-Fast built on ESMC-6B, trained for 1.5M steps."""
+        return cls._release("esmfold2_experimental_fast_base6b", **settings)
+
+    @property
+    def distogram_bins(self) -> np.ndarray:
+        num_bins = self.model.distogram.linear.weight.shape[0]
+        experimental = isinstance(self.model.trunk, RecyclingPairTrunk)
+        return distogram_bin_centers(num_bins, 52.0 if experimental else 22.0)
+
+    def _featurize(
+        self, chains: list[TargetChain], design_char: str | None, design_geometry: str
+    ) -> ESMFold2Features:
+        if self.model.trunk.msa is None and any(c.use_msa for c in chains):
             raise ValueError(
-                "ESMFold2-Fast does not support MSAs (model.esmf.msa_encoder is "
-                "None). Set use_msa=False on all chains, or use ESMFold2Full()."
+                "this checkpoint has no MSA encoder: set use_msa=False on all chains, or use "
+                "a full checkpoint (esmfold2, esmfold2_experimental)."
             )
+        return featurize(
+            self.model.trunk_init.esmc,
+            chains,
+            design_char=design_char,
+            design_geometry=design_geometry,
+        )
 
     def target_only_features(
         self,
         chains: list[TargetChain],
         *,
+        key: PRNGKeyArray,
         design_char: str | None = None,
         design_geometry: str = "G",
-    ):
-        """Featurize a list of real protein chains.
+    ) -> ESMFold2Features:
+        """Featurize `chains`.
 
-        With ``design_char`` set, any residue equal to it (in any chain) is a
-        *designed* position: the trunk gets a ``design_geometry`` ("G"/"A")
-        backbone there and the frozen ESMC sees UNK; everything else is the real
-        residue on every channel (full-atom geometry, real res_type, real LM
-        token). This is the whole design contract — a binder is just a chain
-        with designed positions in it.
-
-        Returns ``(pack, chain_infos)``. The designed token positions (where the
-        frozen ESMC sees UNK) are wherever ``design_char`` appears in the input
-        sequences — the caller put them there, so it can recompute them.
-        """
-        self._check_msa_compat(chains)
-        raw, chain_infos, design_positions = _featurize(
-            chains, design_char=design_char, design_geometry=design_geometry,
-        )
-        pack = _build_pack(
-            self.esmc, raw,
-            design_positions=design_positions,
-            unk_input_id=self.unk_input_id,
-        )
-        return pack, chain_infos
+        Residues equal to `design_char` are designed positions, built as `design_geometry`
+        residues and given to ESMC as X. `key` is unused."""
+        del key
+        return self._featurize(chains, design_char, design_geometry)
 
     def binder_features(
-        self,
-        binder_length: int,
-        chains: list[TargetChain],
-    ):
-        """Design-time pack for a fully-designed binder (chain 0).
+        self, binder_length: int, chains: list[TargetChain], *, key: PRNGKeyArray
+    ) -> ESMFold2Features:
+        """Featurize a designed binder of `binder_length` residues followed by `chains`.
 
-        Thin wrapper over ``target_only_features``: prepends an all-``X`` binder
-        chain (UNK to the frozen ESMC — the design contract) at token positions
-        ``[0, binder_length)``.
-
-        The returned pack has ``refresh=True``: the forward refreshes the binder
-        geometry + ESMC features in-loop from ``argmax(PSSM)``. That geometry
-        refresh tight-packs each residue's atoms, so the binder is allocated at
-        the 14-atom maximum (``"W"``); the placeholder geometry is overwritten
-        before the trunk ever sees it, so its identity is immaterial and not a
-        caller choice.
-
-        For a partially-fixed binder (e.g. a VHH with a fixed framework) still
-        use this function: make the whole binder a designed (all-``X``) chain and
-        pin the framework with ``SetPositions`` during optimization. The in-loop
-        geometry refresh means there's no need to bake the real framework into a
-        ``target_only_features`` template, unlike the other backends.
-        """
-        pack, chain_infos = self.target_only_features(
-            [TargetChain("X" * binder_length, use_msa=False), *chains],
-            # "W" = the 14-atom (max) allocation the in-loop geom refresh needs.
-            design_char="X", design_geometry="W",
+        The binder's residues get atom slots for Trp, the largest residue, and
+        `set_sequence` rebuilds its atoms and ESMC states from `argmax(sequence)`. `key` is
+        unused."""
+        del key
+        chains = [TargetChain("X" * binder_length, use_msa=False), *chains]
+        return dataclasses.replace(
+            self._featurize(chains, "X", "W"),
+            residue_atoms={k: jnp.asarray(v) for k, v in residue_atoms().items()},
         )
-        # Tie geom + LM refresh on for the design pack.
-        return dataclasses.replace(pack, refresh=True), chain_infos
 
-    def build_loss(
+    def set_sequence(
         self,
+        features: ESMFold2Features,
+        sequence: Float[Array, "L 20"],
         *,
-        loss,
-        features,
-        recycling_steps: int = _DEFAULT_NUM_LOOPS,
-        sampling_steps: int = _DEFAULT_NUM_SAMPLING_STEPS,
-        msa_max_depth: int | None = 1024,
-        lm_dropout: float = 0.0,
-    ):
-        """
-        `lm_dropout`: per-step dropout on the LM→pair contribution. >0 sets the
-        static `lm_dropout` field on the design trunk; the per-step optimizer
-        key varies the mask. Always 0 at scoring time (the model's own trunk).
+        key: PRNGKeyArray,
+    ) -> ESMFold2Features:
+        """Set the binder's residue classes and MSA query row from `sequence`.
 
-        The returned loss references `self.esmc` for the binder LM refresh. To
-        share one ESMC across several losses + the PLL term, null it on the model
-        first (`eqx.tree_at(lambda m: m.esmc, model, None)`) and splice a shared
-        copy back in at call time — see `StackedEsmFold2PLL`.
-        """
-        return self.build_multisample_loss(
-            loss=loss,
-            features=features,
-            recycling_steps=recycling_steps,
-            sampling_steps=sampling_steps,
-            num_samples=1,
-            msa_max_depth=msa_max_depth,
-            lm_dropout=lm_dropout,
+        For binder design features, also rebuild the binder's atoms and ESMC states from
+        `argmax(sequence)`. No gradient flows through the rebuilt atoms or states."""
+        del key
+        f = set_binder_sequence(features.features, sequence)
+        if features.residue_atoms is None:
+            return dataclasses.replace(features, features=f)
+        residues = jax.lax.stop_gradient(jnp.argmax(sequence, axis=-1))
+        f, atom37_slot = refresh_binder_atoms(
+            f, features.atom37_slot, features.residue_atoms, residues
+        )
+        states = (
+            f["lm_hidden_states"].at[: len(residues)].set(self._binder_states(residues))
+        )
+        return dataclasses.replace(
+            features, features=f | {"lm_hidden_states": states}, atom37_slot=atom37_slot
         )
 
-    def build_multisample_loss(
-        self,
-        *,
-        loss,
-        features,
-        recycling_steps: int = _DEFAULT_NUM_LOOPS,
-        sampling_steps: int = _DEFAULT_NUM_SAMPLING_STEPS,
-        num_samples: int = 4,
-        reduction=jnp.mean,
-        msa_max_depth: int | None = 1024,
-        lm_dropout: float = 0.0,
-    ):
-        """Build a loss that shares one trunk across multiple diffusion samples.
+    def _binder_states(self, residues: Int[Array, " N"]) -> Float[Array, "N layers D"]:
+        """Return ESMC's hidden states for a binder with amino acids `residues`.
 
-        If ``lm_dropout`` is nonzero, the samples share one trunk dropout
-        realization; only diffusion and its downstream confidence/loss vary.
-        """
-        esmf = self.esmf
-        if lm_dropout:
-            esmf = dataclasses.replace(esmf, lm_dropout=lm_dropout)
-        return ESMFold2Loss(
-            esmf=esmf,
-            pack=features,
-            loss=loss,
-            res_type_perm=self.res_type_perm,
-            distogram_bins=self.distogram_bins,
-            num_loops=recycling_steps,
-            num_sampling_steps=sampling_steps,
-            msa_max_depth=msa_max_depth,
-            geom_templates=_residue_atom_templates() if features.refresh else None,
-            esmc=self.esmc,
-            esmc_token_of_aa=self.esmc_token_of_aa,
-            refresh_lm=features.refresh,
-            num_samples=num_samples,
-            reduction=reduction,
+        Running ESMC on the binder alone gives the same states as running it on the whole
+        system, because ESMC attends within chains, uses absolute positions, and the
+        binder is the first chain."""
+        n = residues.shape[0]
+        ids = jnp.concatenate(
+            [
+                jnp.array([view.BOS]),
+                jnp.asarray(ESMC_ID)[residues],
+                jnp.array([view.EOS]),
+            ]
+        )
+        states = esmc_states(
+            self.model.trunk_init.esmc, ids, jnp.zeros(n + 2, int), jnp.arange(1, n + 1)
+        )
+        return jax.lax.stop_gradient(states)
+
+    def jfold_features(self, features: ESMFold2Features) -> JFeatures:
+        f = features.features
+        # The language model is frozen.
+        lm_hidden_states = jax.lax.stop_gradient(f["lm_hidden_states"])
+        return jesm.features(f | {"lm_hidden_states": lm_hidden_states})
+
+    def token_plddt(self, plddt, trunk: Trunk):
+        """Average the pLDDT of each token's real atoms."""
+        features = trunk.inputs.features
+        atoms = features.atoms
+        return mean_atoms_to_tokens(
+            plddt[:, None],
+            atoms.atom_to_token,
+            atoms.mask,
+            features.token_mask.shape[0],
+        )[:, 0]
+
+    def tokens(self, features: ESMFold2Features) -> TokenInfo:
+        f = features.features
+        res_type = probabilities(f["res_type"], NUM_CLASSES)
+        return TokenInfo(
+            sequence=res_type @ RES_TYPE.T,
+            asym_id=f["asym_id"].astype(jnp.int32),
+            residue_index=f["residue_index"].astype(jnp.int32) + 1,
+            mask=f["token_attention_mask"].astype(bool),
         )
 
-    @eqx.filter_jit
-    def model_output(
-        self,
-        *,
-        PSSM: Float[Array, "N 20"] | None = None,
-        features,
-        recycling_steps: int = _DEFAULT_NUM_LOOPS,
-        sampling_steps: int = _DEFAULT_NUM_SAMPLING_STEPS,
-        msa_max_depth: int | None = 1024,
-        key,
-    ):
-        # Geometry + LM refresh are tied to the pack (`features.refresh`): on for
-        # a `binder_features` design pack, off for a native pack.
-        return forward_with_pssm(
-            self.esmf, features, PSSM,
-            self.res_type_perm,
-            self.distogram_bins,
-            key=key,
-            num_loops=recycling_steps,
-            num_sampling_steps=sampling_steps,
-            msa_max_depth=msa_max_depth,
-            geom_templates=_residue_atom_templates() if features.refresh else None,
-            esmc=self.esmc,
-            esmc_token_of_aa=self.esmc_token_of_aa,
-            refresh_lm=features.refresh,
+    def atom37(self, features: ESMFold2Features, coords: Float[Array, "A 3"]) -> Atom37:
+        f = features.features
+        coords37, mask = scatter_atom37(
+            atom_coords=coords,
+            atom_to_token=f["atom_to_token"].astype(jnp.int32),
+            atom37_idx=features.atom37_slot,
+            n_token=f["res_type"].shape[0],
         )
-
-    def predict(
-        self,
-        *,
-        PSSM: Float[Array, "N 20"] | None = None,
-        features,
-        writer=None,
-        recycling_steps: int = _DEFAULT_NUM_LOOPS,
-        sampling_steps: int = _DEFAULT_NUM_SAMPLING_STEPS,
-        msa_max_depth: int | None = 1024,
-        key,
-    ) -> StructurePrediction:
-        """Fold the (binder+)target complex and return scores + a structure.
-
-        The forward follows the pack (`features.refresh`). A `binder_features`
-        (design) pack runs the *design-time* forward — binder geometry + ESMC
-        features refreshed in-loop from `argmax(PSSM)` — so the returned
-        iPTM/pLDDT match what the design loss saw. A native `target_only_features`
-        pack refreshes neither, for scoring a finished design from real
-        sidechains / tight atom packing.
-
-        Structure writing follows the same flag: a refresh pack's placeholder flat
-        atom names/elements no longer describe the refreshed coordinates, so we
-        write from the canonical atom37 view (`StructureModelOutput.to_structure`),
-        which `refresh_binder_geometry` keeps layout-correct and whose identities
-        come from `full_sequence` (the spliced PSSM). A native pack writes from its
-        (tight) packing and needs `writer`.
-        """
-        out = self.model_output(
-            PSSM=PSSM,
-            features=features,
-            recycling_steps=recycling_steps,
-            sampling_steps=sampling_steps,
-            msa_max_depth=msa_max_depth,
-            key=key,
-        )
-        seq = PSSM if PSSM is not None else jnp.zeros((0, 20))
-        iptm = -IPTMLoss()(seq, out, key=jax.random.key(0))[0]
-
-        if features.refresh:
-            if PSSM is None:
-                # The refresh (geom + LM) is gated on `pssm is not None`, so with
-                # no PSSM the forward leaves the W/atom14 placeholder geometry
-                # (14-atom Trp, all-Ala identities) untouched — `to_structure`
-                # would then write that garbage. A refresh pack is a design pack;
-                # it always has a binder to splice, so require it explicitly.
-                raise ValueError(
-                    "predict() on a refresh (design) pack needs a PSSM; "
-                    "PSSM=None leaves the placeholder binder geometry unrefreshed. "
-                    "Use a native target_only_features pack for target-only folds."
-                )
-            # The in-loop geom refresh repacks the binder into the placeholder
-            # (W/atom14) buffer, so the pack's flat atom names/elements no longer
-            # match the coordinates. The atom37 view IS rebuilt to match (see
-            # `refresh_binder_geometry`), and `to_structure` writes from it with
-            # identities taken from `full_sequence` (the spliced PSSM) — so no
-            # `chain_infos` relabeling is needed.
-            st = out.to_structure()
-        else:
-            if writer is None:
-                raise ValueError(
-                    "predict() needs `writer` (the chain_infos from "
-                    "target_only_features / binder_features) to write the native "
-                    "structure; it's only optional for a refresh (design) pack."
-                )
-            pack: EsmFold2FeaturePack = features
-            feats = pack.features
-            mmcif_str = output_to_mmcif(
-                coords=np.asarray(out.structure_coordinates),
-                plddt=np.asarray(out.plddt),
-                atom_mask=np.asarray(feats.atom_attention_mask[0]),
-                ref_element=np.asarray(feats.ref_element[0]),
-                ref_atom_name_chars=np.asarray(feats.ref_atom_name_chars[0]),
-                chain_infos=writer,
-            )
-            st = gemmi.make_structure_from_block(
-                gemmi.cif.read_string(mmcif_str).sole_block()
-            )
-            if PSSM is not None:
-                # Residue names come from the placeholder `chain_infos` (e.g. all
-                # ALA for an "A"*N binder), never from the PSSM — so relabel the
-                # binder residues to the designed sequence (argmax of the PSSM).
-                # Atom geometry stays at the placeholder (backbone + CB); only the
-                # residue identities are corrected.
-                binder_names = [
-                    gemmi.expand_one_letter(TOKENS[int(k)], gemmi.ResidueKind.AA)
-                    for k in np.argmax(np.asarray(PSSM), axis=-1)
-                ]
-                binder_chain = st[0][0]  # asym_id 0 → first chain → the binder
-                for res, name in zip(binder_chain, binder_names):
-                    res.name = name
-        return StructurePrediction(
-            st=st,
-            plddt=out.plddt,
-            pae=out.pae,
-            iptm=iptm,
-            model_output=out,
-        )
-
-
-def _probe_alphabets() -> tuple[np.ndarray, int, np.ndarray]:
-    """Build the mosaic-20 → res_type-33 permutation matrix, UNK input id, and
-    the ESMC input-id per mosaic-20 residue.
-
-    The perm is read off `res_type` for a chain of the 20 canonical AAs in
-    `TOKENS` order; the UNK id from a one-residue `X` chain; the ESMC ids from
-    `input_ids` of that same 20-AA chain. The char→int mapping is
-    checkpoint-specific, so probe it via the input builder.
-    """
-    from esm.models.esmfold2 import (
-        ESMFold2InputBuilder,
-        ProteinInput,
-        StructurePredictionInput,
-    )
-
-    builder = ESMFold2InputBuilder()
-
-    spi = StructurePredictionInput(
-        sequences=[ProteinInput(id="A", sequence=TOKENS)]
-    )
-    feats, _ = builder.prepare_input(spi)
-    res_type = np.asarray(feats["res_type"])[0]
-    assert res_type.shape == (len(TOKENS),), (
-        f"expected res_type shape ({len(TOKENS)},), got {res_type.shape} "
-        "— the input builder may have inserted extra tokens that break the "
-        "1:1 mapping assumption"
-    )
-    res_type_perm = np.zeros((len(TOKENS), NUM_RES_TYPES), dtype=np.float32)
-    for i in range(len(TOKENS)):
-        res_type_perm[i, int(res_type[i])] = 1.0
-
-    # ESMC input-id per residue (same 20-AA chain, in TOKENS order).
-    esmc_token_of_aa = np.asarray(feats["input_ids"])[0].astype(np.int32)
-    assert esmc_token_of_aa.shape == (len(TOKENS),)
-
-    spi_unk = StructurePredictionInput(
-        sequences=[ProteinInput(id="A", sequence="X")]
-    )
-    feats_unk, _ = builder.prepare_input(spi_unk)
-    unk_input_id = int(np.asarray(feats_unk["input_ids"])[0, 0])
-
-    return res_type_perm, unk_input_id, esmc_token_of_aa
-
-
-def _staticize_scalar_config(tree):
-    """Coerce 0-d array leaves (jax or numpy) to python scalars.
-
-    esmjfold2 / from_torch store configuration as 0-d arrays: TriangleMultiplication
-    `flow` ("incoming"/"outgoing" — a string array), ESMC `n_heads` / `d_head`, the
-    diffusion noise-schedule sigmas, layernorm eps, etc. `eqx.is_array` reports these
-    as arrays, so `eqx.filter_jit` (the optimizer, `predict`) traces them as dynamic.
-    That breaks string leaves outright and any scalar used as a *static* value —
-    reshape dims (`n_heads`) and the numpy-built diffusion schedule both require
-    concrete Python ints/floats. The model is frozen during design (gradients flow to
-    the sequence, never the model), so making these scalars static is safe and is what
-    the library's own code already assumes. Multi-element arrays (weights) are
-    untouched.
-    """
-    def conv(x):
-        if isinstance(x, (np.ndarray, jax.Array)) and getattr(x, "ndim", 1) == 0:
-            return x.item()
-        return x
-
-    return jax.tree_util.tree_map(conv, tree)
-
-
-def _make(checkpoint: str, *, experimental: bool = False) -> ESMFold2:
-    esmf, esmc = _load_pretrained(checkpoint, experimental=experimental)
-    esmf = _staticize_scalar_config(esmf)
-    esmc = _staticize_scalar_config(esmc)
-    res_type_perm, unk_input_id, esmc_token_of_aa = _probe_alphabets()
-    # Distogram range (release 2.0–22.0 Å; experimental 2.0–52.0 Å, matching
-    # its confidence head).
-    min_dist, max_dist = (2.0, 52.0) if experimental else (2.0, 22.0)
-    n_bins = int(esmf.distogram_head.weight.shape[0])
-    return ESMFold2(
-        esmf=esmf,
-        esmc=esmc,
-        res_type_perm=jnp.asarray(res_type_perm),
-        distogram_bins=distogram_bin_centers(n_bins, min_dist, max_dist),
-        esmc_token_of_aa=jnp.asarray(esmc_token_of_aa),
-        unk_input_id=unk_input_id,
-    )
-
-
-def ESMFold2Fast() -> ESMFold2:
-    """Single-sequence ESMFold2 (no MSA encoder). Default for binder design.
-
-    Recycling (`recycling_steps`) and diffusion (`sampling_steps`) counts are
-    per-call knobs on `build_loss` / `predict`, defaulting to the module globals
-    `_DEFAULT_NUM_LOOPS` / `_DEFAULT_NUM_SAMPLING_STEPS`.
-    """
-    return _make("biohub/ESMFold2-Fast")
-
-
-def ESMFold2Full() -> ESMFold2:
-    """Full ESMFold2 with MSA encoder. Heavier; intended for target structure
-    prediction with real MSAs. (Pass larger `recycling_steps` / `sampling_steps`
-    to `predict` for full-quality inference.)
-    """
-    return _make("biohub/ESMFold2")
-
-
-def ESMFold2ExperimentalFast() -> ESMFold2:
-    """Single-sequence ESMFold2-Experimental-Fast.
-
-    Closer to a standard AF3-style model than the release ``Fast``: no parcae
-    refinement state, LM contribution added once to ``z_init`` outside the
-    loop, slimmer confidence head (no PDE / no resolved). No MSA encoder.
-    """
-    return _make("biohub/ESMFold2-Experimental-Fast", experimental=True)
-
-def ESMFold2ExperimentalFast2025() -> ESMFold2:
-    """Single-sequence ESMFold2-Experimental-Fast.
-
-    Closer to a standard AF3-style model than the release ``Fast``: no parcae
-    refinement state, LM contribution added once to ``z_init`` outside the
-    loop, slimmer confidence head (no PDE / no resolved). No MSA encoder.
-    """
-    return _make("biohub/ESMFold2-Experimental-Fast-Cutoff2025", experimental=True)
-
-
-def ESMFold2ExperimentalFastBase(
-    size: str = "600M", steps: str = "1500k"
-) -> ESMFold2:
-    """ESMFold2-Experimental-Fast ``base{size}`` training-step sweep.
-
-    ``size`` ∈ {``"300M"``, ``"600M"``, ``"6B"``}; ``steps`` selects the
-    training-step checkpoint tag ∈ {``"250k"``, ``"500k"``, ``"750k"``,
-    ``"1000k"``, ``"1500k"``}. The 300M / 600M variants are lighter single-
-    sequence design models — small enough to sit alongside a second structure
-    model (e.g. ``ProtenixV2``) in one kernel without OOM.
-
-    Note: these checkpoints' confidence heads are non-functional
-    (``model_output`` returns pLDDT / PAE as 0), so re-fold designs with a full
-    model such as ``ESMFold2ExperimentalFast2025`` for held-out iPTM validation.
-    """
-    return _make(
-        f"biohub/ESMFold2-Experimental-Fast-base{size}-step{steps}",
-        experimental=True,
-    )
-
-
-def ESMFold2ExperimentalFast300M(steps: str = "1500k") -> ESMFold2:
-    """300M ESMFold2-Experimental-Fast design model. See ``ESMFold2ExperimentalFastBase``."""
-    return ESMFold2ExperimentalFastBase("300M", steps)
-
-
-def ESMFold2ExperimentalFast600M(steps: str = "1500k") -> ESMFold2:
-    """600M ESMFold2-Experimental-Fast design model. See ``ESMFold2ExperimentalFastBase``."""
-    return ESMFold2ExperimentalFastBase("600M", steps)
-
-
-def ESMFold2ExperimentalFast6B(steps: str = "1500k") -> ESMFold2:
-    """6B ESMFold2-Experimental-Fast design model (large). See ``ESMFold2ExperimentalFastBase``."""
-    return ESMFold2ExperimentalFastBase("6B", steps)
-
-
-def ESMFold2ExperimentalFull() -> ESMFold2:
-    """ESMFold2-Experimental with MSA encoder. AF3-style architecture; intended
-    for target structure prediction with real MSAs.
-    """
-    return _make("biohub/ESMFold2-Experimental", experimental=True)
-
-def ESMFold2ExperimentalFull2025() -> ESMFold2:
-    """ESMFold2-Experimental with MSA encoder. AF3-style architecture; intended
-    for target structure prediction with real MSAs.
-    """
-    return _make("biohub/ESMFold2-Experimental-Cutoff2025", experimental=True)
-
-
-
+        return Atom37(coords=coords37, mask=mask)

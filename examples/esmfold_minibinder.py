@@ -1,14 +1,14 @@
 import marimo
 
-__generated_with = "0.23.14"
+__generated_with = "0.25.0"
 app = marimo.App(width="medium")
 
 
 @app.cell
 def _(mo):
     mo.callout(
-        """Demo de novo minibinder design against PD-L1, using a as-faithful-as-possible recreation of the (rather good) ESMFold2 
-        binder design algorithm""",
+        """Demo de novo minibinder design against ubiquitin using the ESMFold2
+        binder design algorithm.""",
         kind="success",
     )
     return
@@ -20,93 +20,106 @@ def _():
 
     os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = "0.95"
 
-    import time
-
+    import equinox as eqx
     import jax
-    import jax.numpy as jnp
     import marimo as mo
     import numpy as np
+    from jfold import pretrained
 
     import mosaic.losses.structure_prediction as sp
-    from mosaic.common import TOKENS
-    from mosaic.losses.esmfold2 import StackedEsmFold2PLL
-    from mosaic.losses.esmc import ESMCPseudoPerplexity
-    from mosaic.losses.transformations import NormedGradient, SetPositions
-    from mosaic.models.esmfold2 import (
-        ESMFold2ExperimentalFast,
-        ESMFold2ExperimentalFast2025,
-        ESMFold2Fast,
-    )
-    from mosaic.common import LossTerm
-    from mosaic.losses.esmc import load_esmc
+    from mosaic.biohub import BiohubObjective
+    from mosaic.cache import cache_dir
+    from mosaic.common import TOKENS, LossTerm
+    from mosaic.losses.esmc import ESMCPseudoPerplexity, load_esmc
+    from mosaic.models.esmfold2 import ESMFold2
     from mosaic.structure_prediction import TargetChain
-    import equinox as eqx
 
     return (
+        BiohubObjective,
         ESMCPseudoPerplexity,
-        ESMFold2ExperimentalFast,
-        ESMFold2ExperimentalFast2025,
+        ESMFold2,
         LossTerm,
-        StackedEsmFold2PLL,
         TOKENS,
         TargetChain,
+        cache_dir,
         eqx,
         jax,
         load_esmc,
         mo,
         np,
+        pretrained,
         sp,
     )
 
 
 @app.cell
 def _():
-    from mosaic.optimizers import biohub_optimizer
+    from mosaic.biohub import biohub_design
 
-    return (biohub_optimizer,)
+    return (biohub_design,)
 
 
 @app.cell
-def _(ESMFold2ExperimentalFast, ESMFold2ExperimentalFast2025, eqx, load_esmc):
-    model_0 = ESMFold2ExperimentalFast()
-    model_1 = ESMFold2ExperimentalFast2025()
-    # remove esmc models
-    model_0 = eqx.tree_at(lambda m: m.esmc, model_0, None)
-    model_1 = eqx.tree_at(lambda m: m.esmc, model_1, None)
-
+def _(ESMFold2, cache_dir, eqx, jax, load_esmc, pretrained):
+    # ESMC-6B with its masked-LM head, for the PLL. Its backbone is the ESMC the ESMFold2
+    # experimental models read, so they share it: they are loaded without their own, and
+    # `BiohubObjective` splices the shared one in.
     esmc = load_esmc(model_name="esmc_6b")
-    return esmc, model_0, model_1
+
+
+    def without_esmc(name):
+        """`name`'s converted ESMFold2 on the accelerator, its own ESMC dropped on the host."""
+        with jax.default_device(jax.devices("cpu")[0]):
+            model = pretrained.load(name, cache=cache_dir("jfold"))
+        model = eqx.tree_at(lambda m: m.trunk_init.esmc, model, None)
+        return jax.device_put(model, jax.devices()[0])
+
+
+    def with_esmc(model):
+        """`model` (an `ESMFold2`) reading the shared ESMC."""
+        return eqx.tree_at(
+            lambda m: m.model.trunk_init.esmc,
+            model,
+            esmc.esmc,
+            is_leaf=lambda x: x is None,
+        )
+
+
+    fast = without_esmc("esmfold2_experimental_fast")
+    fast_2025 = without_esmc("esmfold2_experimental_fast_cutoff2025")
+    design_models = [
+        ESMFold2(fast, lm_dropout=0.5),
+        ESMFold2(fast_2025, lm_dropout=0.5),
+    ]
+    return design_models, esmc, fast_2025, with_esmc
 
 
 @app.cell
-def _(ESMFold2ExperimentalFast2025, eqx, esmc):
-    validation_model = ESMFold2ExperimentalFast2025()
-    # Dedup ESMC: drop this model's own copy and share the single loaded esmc_6b
-    # (same weights model_0/model_1 use for design) rather than holding a second
-    # ~24GB copy resident -- that duplicate is what OOMs the final predict.
-    validation_model = eqx.tree_at(lambda m: m.esmc, validation_model, None)
-    validation_model = eqx.tree_at(
-        lambda m: m.esmc, validation_model, esmc, is_leaf=lambda l: l is None
+def _(ESMFold2, fast_2025, with_esmc):
+    # The same weights as the second design model, with upstream's language-model dropout.
+    validation_model = with_esmc(
+        ESMFold2(fast_2025)
     )
     return (validation_model,)
 
 
 @app.cell
 def _():
-    TARGET_SEQUENCE = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG"
+    TARGET_SEQUENCE = (
+        "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG"
+    )
 
-    BINDER_LENGTH = 120
+    BINDER_LENGTH = 70
     return BINDER_LENGTH, TARGET_SEQUENCE
 
 
 @app.cell
-def _(BINDER_LENGTH, TARGET_SEQUENCE, TargetChain, eqx, esmc, model_0, np):
+def _(BINDER_LENGTH, design_models, jax, TARGET_SEQUENCE, TargetChain, with_esmc):
     target_chains = [TargetChain(TARGET_SEQUENCE, use_msa=False)]
 
-    features, _ = eqx.tree_at(
-        lambda m: m.esmc, model_0, esmc, is_leaf=lambda l: l is None
-    ).binder_features(BINDER_LENGTH, target_chains)
-    sqrtM = float(np.sqrt(BINDER_LENGTH))
+    features = with_esmc(design_models[0]).binder_features(
+        BINDER_LENGTH, target_chains, key=jax.random.key(0)
+    )
     return features, target_chains
 
 
@@ -114,7 +127,7 @@ def _(BINDER_LENGTH, TARGET_SEQUENCE, TargetChain, eqx, esmc, model_0, np):
 def _(sp):
     structure_loss = (
         0.5 * sp.WithinBinderContact(num_contacts_per_residue=2)
-        + 0.5
+        + 1.5
         * sp.ESMFoldInterContact(
             contact_distance=22.0,
         )
@@ -125,32 +138,26 @@ def _(sp):
 
 @app.cell
 def _(
+    BiohubObjective,
     ESMCPseudoPerplexity,
-    StackedEsmFold2PLL,
+    design_models,
     esmc,
     features,
-    model_0,
-    model_1,
     structure_loss,
 ):
-    ppl_weight = 0.15
+    def build_objective(loss):
+        return BiohubObjective(
+            [
+                model.build_loss(loss=loss, features=features, recycling_steps=2)
+                for model in design_models
+            ],
+            esmc,
+            ESMCPseudoPerplexity(),
+            pll_weight=0.15,
+        )
 
-    loss = StackedEsmFold2PLL(
-        [
-            model.build_loss(
-                loss=structure_loss,
-                features=features,
-                recycling_steps=1,
-                msa_max_depth=1024,
-                # geom + LM refresh are tied to the (design) features from binder_features.
-                lm_dropout=0.5,
-            )
-            for model in (model_0, model_1)
-        ],
-        esmc,
-        ESMCPseudoPerplexity(None),
-    )
-    return (loss,)
+    objective = build_objective(structure_loss)
+    return build_objective, objective
 
 
 @app.cell
@@ -162,7 +169,7 @@ def _():
 @app.cell
 def _(mo):
     mo.md(r"""
-    We can also give the biohub optimizer a "tail loss" to select the final iterate. This gets a bit complicated: we want to avoid computing this loss on every iteration, and we don't want to differentiate through the structure and confidence modules.
+    Below temperature 0.05, the Biohub design routine uses a tail objective that also reports negative ipTM for selecting each design's best iterate. The monitor returns zero loss so confidence predictions do not contribute to the design gradient.
     """)
     return
 
@@ -170,7 +177,7 @@ def _(mo):
 @app.cell
 def _(LossTerm, sp):
     class IPTMMonitor(LossTerm):
-        """Adapter to report iptm as a ranking_loss for biohub_optimizer -- returns 0.0 to avoid backprop through structure + confidence modules."""
+        """Report negative ipTM for selection without a confidence gradient."""
 
         def __call__(self, seq, output, key):
             neg_iptm, _ = sp.IPTMLoss()(seq, output, key)
@@ -180,32 +187,9 @@ def _(LossTerm, sp):
 
 
 @app.cell
-def _(
-    ESMCPseudoPerplexity,
-    IPTMMonitor,
-    StackedEsmFold2PLL,
-    esmc,
-    features,
-    model_0,
-    model_1,
-    structure_loss,
-):
-    structure_term_tail = StackedEsmFold2PLL(
-        [
-            model.build_loss(
-                loss=structure_loss + IPTMMonitor(),
-                features=features,
-                recycling_steps=1,
-                msa_max_depth=1024,
-                # geom + LM refresh are tied to the (design) features from binder_features.
-                lm_dropout=0.5,
-            )
-            for model in (model_0, model_1)
-        ],
-        esmc,
-        ESMCPseudoPerplexity(None),
-    )
-    return (structure_term_tail,)
+def _(IPTMMonitor, build_objective, structure_loss):
+    tail_objective = build_objective(structure_loss + IPTMMonitor())
+    return (tail_objective,)
 
 
 @app.cell
@@ -223,24 +207,23 @@ def _(TOKENS, np):
 def _(
     B,
     BINDER_LENGTH,
-    biohub_optimizer,
+    TOKENS,
+    biohub_design,
     jax,
-    loss,
     no_cysteine_mask,
-    structure_term_tail,
+    objective,
+    tail_objective,
 ):
-    SEED = 1
-    x0 = 1e-4 * jax.random.normal(
-        jax.random.key(SEED), shape=(B, BINDER_LENGTH, 20)
-    )
-    pssm, neg_iptm = biohub_optimizer(
-        loss_function=loss,
+    SEED = 0
+    x0 = 0.01 * jax.random.normal(jax.random.key(SEED), shape=(B, BINDER_LENGTH, 20))
+    x0 = x0.at[:, :, TOKENS.index("C")].set(-1e6)
+    pssm, neg_iptm = biohub_design(
+        objective=objective,
         logits=x0,
         verbose=True,
-        mask=no_cysteine_mask(BINDER_LENGTH),
-        tail_loss_function=structure_term_tail,
+        gradient_mask=no_cysteine_mask(BINDER_LENGTH),
+        tail_objective=tail_objective,
         key=jax.random.key(SEED + 1),
-        beta = 0.5
     )
     return neg_iptm, pssm
 
@@ -267,11 +250,11 @@ def _(mo):
 
 
 @app.cell
-def _(BINDER_LENGTH, target_chains, validation_model):
-    validation_features, val_writer = validation_model.binder_features(
-        binder_length=BINDER_LENGTH, chains=target_chains
+def _(BINDER_LENGTH, jax, target_chains, validation_model):
+    validation_features = validation_model.binder_features(
+        binder_length=BINDER_LENGTH, chains=target_chains, key=jax.random.key(0)
     )
-    return val_writer, validation_features
+    return (validation_features,)
 
 
 @app.cell
@@ -284,14 +267,13 @@ def _(plt, pssm):
 
 
 @app.cell
-def _(jax, pssm, val_writer, validation_features, validation_model):
+def _(jax, pssm, validation_features, validation_model):
     prediction = validation_model.predict(
         PSSM=jax.nn.one_hot(pssm[0].argmax(-1), 20),
         features=validation_features,
-        writer=val_writer,
         key=jax.random.key(0),
-        recycling_steps=20,
-        sampling_steps=100,
+        recycling_steps=21,
+        sampler=validation_model.sampler(100),
     )
     return (prediction,)
 

@@ -33,10 +33,17 @@ from boltzgen.model.modules.masker import BoltzMasker
 from boltzgen.task.predict.data_from_yaml import DataConfig, FromYamlDataModule
 from boltzgen.task.predict.writer import DesignWriter
 from jaxtyping import Array, Float, PyTree
+from jfold.sampling import (
+    Denoise,
+    SamplerSettings,
+    masked_centering,
+    no_alignment,
+    rigid_align_stop_gradient,
+    schedules,
+)
 
-from ..util import pairwise_distance
 from ..cache import resolve_cache
-
+from ..util import pairwise_distance
 
 
 def load_boltzgen(checkpoint_dir: Path | None = None, model_diverse=True):
@@ -332,90 +339,33 @@ def load_features_and_structure_writer(
     )
 
 
-class Sampler(eqx.Module):
-    """Hold conditioner information for repeated sampling from stucture module. Can be vmapped, jitted, etc."""
+@eqx.filter_jit
+def boltzgen_trunk(
+    model: joltzgen.JoltzGen,
+    features: PyTree,
+    *,
+    recycling_steps: int,
+    key,
+    deterministic: bool = True,
+):
+    """Run embedding + trunk recycling. Returns (initial_embedding, trunk_state).
 
-    trunk_s: Float[Array, "N S"]
-    s_inputs: Float[Array, "N S"]
-    feats: dict[str, any]
-    q: Float[Array, "..."]
-    c: Float[Array, "..."]
-    to_keys: any
-    atom_enc_bias: Float[Array, "..."]
-    atom_dec_bias: Float[Array, "..."]
-    token_trans_bias: Float[Array, "..."]
+    Sample structures from the trunk with `jfold.sampling.sample`:
 
-    @eqx.filter_jit
-    @staticmethod
-    def from_features(
-        *,
-        model: joltzgen.JoltzGen,
-        features: dict[str, any],
-        recycling_steps: int,
-        key,
-        deterministic: bool = True,
-    ):
-        initial_embedding = model.embed_inputs(features)
+        denoise, atom_mask = boltzgen_denoiser(model, features, *trunk)
+        sampler = boltzgen_sampler(model.structure_module, 300, step_scale=2.0, noise_scale=0.88)
+        coords = sample(denoise, atom_mask, sampler, key=key)
+    """
+    initial_embedding = model.embed_inputs(features)
+    trunk_state, _ = model.recycle(
+        initial_embedding=initial_embedding,
+        recycling_steps=recycling_steps,
+        feats=features,
+        key=key,
+        deterministic=deterministic,
+    )
+    return initial_embedding, trunk_state
 
-        trunk_state, key = model.recycle(
-            initial_embedding=initial_embedding,
-            recycling_steps=recycling_steps,
-            feats=features,
-            key=key,
-            deterministic=deterministic,
-        )
-
-        q, c, to_keys, atom_enc_bias, atom_dec_bias, token_trans_bias = (
-            model.diffusion_conditioning(
-                trunk_state.s,
-                trunk_state.z,
-                initial_embedding.relative_position_encoding,
-                features,
-            )
-        )
-
-        return Sampler(
-            trunk_s=trunk_state.s,
-            s_inputs=initial_embedding.s_inputs,
-            feats=features,
-            q=q,
-            c=c,
-            to_keys=to_keys,
-            atom_enc_bias=atom_enc_bias,
-            atom_dec_bias=atom_dec_bias,
-            token_trans_bias=token_trans_bias,
-        )
-
-    def __call__(
-        self,
-        *,
-        structure_module: joltzgen.AtomDiffusion,
-        num_sampling_steps: int,
-        step_scale: float,
-        noise_scale: float,
-        key,
-        sample_schedule="dilated",
-    ):
-        return structure_module.sample(
-            s_trunk=self.trunk_s,
-            s_inputs=self.s_inputs,
-            feats=self.feats,
-            num_sampling_steps=num_sampling_steps,
-            atom_mask=self.feats["atom_pad_mask"],
-            multiplicity=1,
-            diffusion_conditioning={
-                "q": self.q,
-                "c": self.c,
-                "to_keys": self.to_keys,
-                "atom_enc_bias": self.atom_enc_bias,
-                "atom_dec_bias": self.atom_dec_bias,
-                "token_trans_bias": self.token_trans_bias,
-            },
-            key=jax.random.fold_in(key, 2),
-            step_scale=step_scale,
-            noise_scale=noise_scale,
-            sample_schedule=sample_schedule,
-        )
 
 def _coords_to_restype(coords, *, des_idx, threshold: float = 0.5):
     design_coords = coords[des_idx]
@@ -498,3 +448,85 @@ class BoltzGenOutput(eqx.Module):
         return self.sample
 
 
+def _denoise(structure_module: joltzgen.AtomDiffusion, conditioning: PyTree, x, sigma):
+    # The score model has no dropout, so it needs no key.
+    return structure_module.preconditioned_network_forward(
+        x[None], sigma, conditioning, key=None
+    )[0]
+
+
+def boltzgen_denoiser(
+    model: joltzgen.JoltzGen, features: PyTree, initial_embedding, trunk_state
+) -> tuple[Denoise, Float[Array, " A"]]:
+    """Build the denoiser from the outputs of `boltzgen_trunk`.
+
+    Return the denoiser and the atom mask.
+    """
+    q, c, to_keys, atom_enc_bias, atom_dec_bias, token_trans_bias = (
+        model.diffusion_conditioning(
+            trunk_state.s,
+            trunk_state.z,
+            initial_embedding.relative_position_encoding,
+            features,
+        )
+    )
+    conditioning = {
+        "s_trunk": trunk_state.s,
+        "s_inputs": initial_embedding.s_inputs,
+        "feats": features,
+        "multiplicity": 1,
+        # Computed once because it does not depend on the diffusion step.
+        "diffusion_conditioning": {
+            "q": q,
+            "c": c,
+            "to_keys": to_keys,
+            "atom_enc_bias": atom_enc_bias,
+            "atom_dec_bias": atom_dec_bias,
+            "token_trans_bias": token_trans_bias,
+        },
+    }
+    denoise = eqx.Partial(_denoise, model.structure_module, conditioning)
+    return denoise, features["atom_pad_mask"][0]
+
+
+def boltzgen_sampler(
+    structure_module: joltzgen.AtomDiffusion,
+    num_steps: int,
+    *,
+    step_scale: float,
+    noise_scale: float,
+    dilate: bool = True,
+    schedule: schedules.Schedule | None = None,
+) -> SamplerSettings:
+    """Return the `SamplerSettings` that reproduce `AtomDiffusion.sample`.
+
+    If `dilate` is true, the time grid is warped with BoltzGen's time dilation. Otherwise
+    the schedule is plain Karras, which is BoltzGen's `"af3"` schedule. `schedule`
+    defaults to the model's own Karras schedule.
+
+    BoltzGen multiplies the churn noise by `noise_scale` twice, so the equivalent
+    `SamplerSettings.noise_scale` is its square.
+    """
+    m = structure_module
+    if schedule is None:
+        schedule = schedules.Karras(rho=m.rho)
+    t = np.linspace(0.0, 1.0, num_steps)
+    if dilate:
+        t = schedules.dilate(
+            t,
+            start=m.time_dilation_start,
+            end=m.time_dilation_end,
+            dilation=m.time_dilation,
+        )
+    sigmas = schedules.append_zero(
+        schedule(t, sigma_data=m.sigma_data, s_max=m.sigma_max, s_min=m.sigma_min)
+    )
+    return SamplerSettings(
+        sigmas=sigmas,
+        gamma_0=m.gamma_0,
+        gamma_min=m.gamma_min,
+        noise_scale=noise_scale**2,
+        step_scale=step_scale,
+        center=masked_centering,
+        align=rigid_align_stop_gradient if m.alignment_reverse_diff else no_alignment,
+    )

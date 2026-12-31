@@ -1,64 +1,61 @@
-"""ESM-C pseudo-likelihood loss, backed by esmjfold2's ESMC port.
+"""ESM-C pseudo-likelihood losses, using jfold's ESMC models with masked-LM heads."""
 
-`Biohub/ESMC-300M` matches EvolutionaryScale's `esmc_300m` to fp tolerance, so
-this reuses esmjfold2's ESMC instead of a second port. Loading goes through
-transformers + esmjfold2's `from_torch`, i.e. torch + the Biohub transformers
-fork (both are dependencies) are needed at load time.
-"""
-
-import functools
-import gc
+from __future__ import annotations
 
 import equinox as eqx
 import jax
 import numpy as np
 from jax import numpy as jnp
+from jax.typing import DTypeLike
 from jaxtyping import Array, Float
+from jfold import pretrained
+from jfold.models.esmfold2 import ESMC_VOCAB, ESMCForMaskedLM
 
-import esmjfold2
-from esmjfold2.esmc import ESMCForMaskedLM
-
-from ..common import TOKENS, LossTerm
 from ..cache import cache_dir
+from ..common import TOKENS, LossTerm
 
 ESMC_VOCAB_SIZE = 64
-_CHECKPOINTS = {
-    "esmc_300m": "Biohub/ESMC-300M",
-    "esmc_600m": "Biohub/ESMC-600M",
-    "esmc_6b": "Biohub/ESMC-6B",
+# jfold checkpoint names, keyed by short name and by Hugging Face repository.
+_RELEASES = {
+    "esmc_300m": "esmc_300m_mlm",
+    "esmc_600m": "esmc_600m_mlm",
+    "esmc_6b": "esmc_6b_mlm",
+    "biohub/esmc-300m": "esmc_300m_mlm",
+    "biohub/esmc-600m": "esmc_600m_mlm",
+    "biohub/esmc-6b": "esmc_6b_mlm",
 }
 
 
 def esmc_vocab() -> dict[str, int]:
-    """ESM-C token → embedding-row index, from the esm tokenizer."""
-    from esm.tokenization import EsmSequenceTokenizer
-
-    return EsmSequenceTokenizer().get_vocab()
+    """Return a map from ESM-C token to its embedding row."""
+    return dict(ESMC_VOCAB)
 
 
-def load_esmc(model_name: str = "esmc_300m", *, dtype=None) -> ESMCForMaskedLM:
-    """Load ESM-C (backbone + MLM head) as an Equinox `ESMCForMaskedLM`.
+def load_esmc(
+    model_name: str = "esmc_300m", *, compute_dtype: DTypeLike = "bfloat16"
+) -> ESMCForMaskedLM:
+    """Load ESM-C with its masked-LM head, downloading it on first use.
 
-    `model_name` is an alias (`esmc_300m` / `esmc_600m` / `esmc_6b`) or a raw
-    HuggingFace id. `dtype` is the torch load precision (default fp32); the
-    converter upcasts bf16 → fp32, so only fp16 actually shrinks the JAX model.
-    Loads via torch + the Biohub transformers fork (both are dependencies).
+    `model_name` is `esmc_300m`, `esmc_600m`, `esmc_6b` or a Biohub repository name
+    such as `Biohub/ESMC-6B`. With `compute_dtype="bfloat16"` the weights are stored
+    in bfloat16 to halve memory, and computation still runs in float32.
     """
-    import torch
-    from transformers.models.esmc.modeling_esmc import ESMCForMaskedLM as TorchESMC
-
-    checkpoint = _CHECKPOINTS.get(model_name, model_name)
-    torch_model = TorchESMC.from_pretrained(
-        checkpoint, dtype=dtype or torch.float32, cache_dir=cache_dir() / "huggingface"
-    ).eval()
-    model = esmjfold2.from_torch(torch_model)
-    del torch_model
-    gc.collect()
-    return model
+    if jnp.dtype(compute_dtype) not in (jnp.dtype("float32"), jnp.dtype("bfloat16")):
+        raise ValueError("compute_dtype must be float32 or bfloat16")
+    release = _RELEASES.get(model_name.lower())
+    if release is None:
+        raise ValueError(f"unknown ESMC {model_name!r}; one of {sorted(_RELEASES)}")
+    with jax.default_device(jax.devices("cpu")[0]):
+        model = pretrained.load(release, cache=cache_dir("jfold"))
+        if jnp.dtype(compute_dtype) == jnp.bfloat16:
+            model = jax.tree.map(
+                lambda x: x.astype(jnp.bfloat16) if eqx.is_inexact_array(x) else x, model
+            )
+    return eqx.filter_shard(model, jax.sharding.SingleDeviceSharding(jax.devices()[0]))
 
 
 def boltz_to_esmc_matrix(vocab: dict[str, int]) -> np.ndarray:
-    """One-hot map from standard (mosaic `TOKENS`) order to ESM-C tokenization."""
+    """Return the one-hot matrix mapping mosaic `TOKENS` order to ESM-C tokens."""
     T = np.zeros((len(TOKENS), ESMC_VOCAB_SIZE), dtype=np.float32)
     for i, tok in enumerate(TOKENS):
         T[i, vocab[tok]] = 1.0
@@ -78,6 +75,7 @@ class ESMCPseudoLikelihood(LossTerm):
     stop_grad: bool = True
 
     def __call__(self, seq_standard_tokens: Float[Array, "N 20"], *, key):
+        seq_standard_tokens = seq_standard_tokens.astype(jnp.float32)
         n = seq_standard_tokens.shape[0]
         vocab = esmc_vocab()
         # standard tokenization → ESM tokenization, then add cls/eos
@@ -94,13 +92,8 @@ class ESMCPseudoLikelihood(LossTerm):
             masked_tokens = esm_toks.at[index].set(
                 jax.nn.one_hot(vocab["<mask>"], ESMC_VOCAB_SIZE)
             )
-            # Embed by matmul rather than the integer lookup in
-            # `ESMCForMaskedLM.__call__`, so gradients reach the soft sequence.
-            x = masked_tokens @ self.esm.esmc.embed.weight
-            x, _ = self.esm.esmc.transformer(
-                x[None], None, collect_hidden_states=False
-            )
-            logits = self.esm.lm_head(x)[0]
+            # ESMC accepts probability vectors, so gradients flow to the soft sequence.
+            logits = self.esm(masked_tokens).astype(jnp.float32)
             return jax.nn.log_softmax(logits[index])
 
         masked_log_likelihoods = jax.vmap(single_ll)(jnp.arange(start=1, stop=n + 1))
@@ -110,19 +103,15 @@ class ESMCPseudoLikelihood(LossTerm):
         return -pll, {"esmc_pll": pll}
 
 
-
 class ESMCPseudoPerplexity(LossTerm):
     """Pseudoperplexity loss from Algorithm 14 of ESMfold2 paper.
 
-    `design_idx` restricts which positions may be masked (and scored): the
-    masked positions for each sample are drawn from `design_idx`, and
-    `masking_fraction` is taken relative to its length. If None, every
-    position in `seq_standard_tokens` is maskable.
+    `design_idx` lists the positions that may be masked and scored, and
+    `masking_fraction` is relative to its length. If None, every position can be
+    masked.
     """
 
-    # The ESMC (backbone + MLM head). May be None when a shared one is spliced
-    # in at call time (see `StackedEsmFold2PLL` in losses/esmfold2.py) — built
-    # that way the term holds no ESMC copy of its own.
+    # None when `mosaic.biohub.BiohubObjective` supplies a shared ESMC at call time.
     esm: ESMCForMaskedLM | None = None
     masking_fraction: float = 0.15
     num_samples: int = 4
@@ -132,13 +121,22 @@ class ESMCPseudoPerplexity(LossTerm):
     )
 
     def __call__(self, seq_standard_tokens: Float[Array, "N 20"], *, key):
+        esm = self.esm
+        if esm is None:
+            raise ValueError("Attach an ESMC model before evaluating the PLL loss")
+        seq_standard_tokens = seq_standard_tokens.astype(jnp.float32)
         n = seq_standard_tokens.shape[0]
         vocab = esmc_vocab()
-        # standard tokenization → ESM tokenization, then add cls/eos
         esm_toks_unpadded = seq_standard_tokens @ boltz_to_esmc_matrix(vocab)
 
-        esm_toks_unpadded_one_hot_ste = jax.nn.one_hot(esm_toks_unpadded.argmax(-1), esm_toks_unpadded.shape[-1])
-        esm_toks_unpadded_one_hot_ste = esm_toks_unpadded_one_hot_ste + esm_toks_unpadded - jax.lax.stop_gradient(esm_toks_unpadded)
+        esm_toks_unpadded_one_hot_ste = jax.nn.one_hot(
+            esm_toks_unpadded.argmax(-1), esm_toks_unpadded.shape[-1]
+        )
+        esm_toks_unpadded_one_hot_ste = (
+            esm_toks_unpadded_one_hot_ste
+            + esm_toks_unpadded
+            - jax.lax.stop_gradient(esm_toks_unpadded)
+        )
 
         esm_toks = jnp.concatenate(
             [
@@ -148,36 +146,37 @@ class ESMCPseudoPerplexity(LossTerm):
             ]
         )
 
-        # Positions eligible for masking (default: all of them). `idx_pool` is
-        # passed straight to `jax.random.choice`: an int n samples arange(n),
-        # a 1-D array samples its element values (the actual position indices).
+        # jax.random.choice samples arange(n) when given an int n, and the array's
+        # values when given an array.
         idx_pool = n if self.design_idx is None else self.design_idx
         pool_size = n if self.design_idx is None else self.design_idx.shape[0]
 
         def single_sample(key):
             n_masked = int(self.masking_fraction * pool_size)
-            masked_idx = jax.random.choice(key, idx_pool, shape = (n_masked,), replace=False)
+            masked_idx = jax.random.choice(
+                key, idx_pool, shape=(n_masked,), replace=False
+            )
 
-
-            masked_tokens = esm_toks.at[masked_idx+1].set( #offset for <cls>
+            masked_tokens = esm_toks.at[masked_idx + 1].set(  # offset for <cls>
                 jax.nn.one_hot(vocab["<mask>"], ESMC_VOCAB_SIZE)
             )
-            # Embed by matmul rather than the integer lookup in
-            # `ESMCForMaskedLM.__call__`, so gradients reach the soft sequence.
-            x = masked_tokens @ self.esm.esmc.embed.weight
-            x, _ = self.esm.esmc.transformer(
-                x[None], None, collect_hidden_states=False
+            logits = esm(masked_tokens).astype(jnp.float32)
+            return (
+                -(
+                    esm_toks_unpadded[masked_idx]
+                    * jax.nn.log_softmax(logits[masked_idx + 1])
+                ).sum()
+                / n_masked
             )
-            logits = self.esm.lm_head(x)[0]
-            return -(esm_toks_unpadded[masked_idx] * jax.nn.log_softmax(logits[masked_idx+1])).sum()/n_masked
 
-        masked_perplexities = jax.vmap(single_sample)(jax.random.split(key, self.num_samples))
-        
+        masked_perplexities = jax.vmap(single_sample)(
+            jax.random.split(key, self.num_samples)
+        )
+
         per = masked_perplexities.mean()
-        # `per` is the mean masked NLL (pseudo-log-perplexity, lower = more
-        # likely); minimizing it favors plausible sequences. Also report the
-        # actual pseudo-perplexity exp(per) (interpretable: ~1 perfect,
-        # ~|vocab| for random).
+        # `per` is the mean masked negative log-likelihood. Its exponential, the
+        # pseudo-perplexity, is about 1 for a perfect model and about the vocabulary
+        # size for a random one.
         return per, {
             "esmc_perplexity": jnp.exp(per),
             "esmc_log_perplexity": per,

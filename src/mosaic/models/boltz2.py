@@ -1,211 +1,163 @@
-from mosaic.structure_prediction import (
-    StructurePredictionModel,
-    TargetChain,
-    StructurePrediction,
-)
+"""Boltz-2 backend running on jfold.
 
-from mosaic.losses.structure_prediction import IPTMLoss
+Inputs are featurized with `jfold.featurize`, which builds the same features as upstream
+Boltz-2 apart from the random placement of reference conformers. The forward pass uses
+jfold's converted Boltz-2 weights from `jfold.pretrained`.
 
-from mosaic.losses.boltz2 import (
-    load_boltz2 as lb,
-    load_features_and_structure_writer,
-    set_binder_sequence,
-    boltz2_trunk,
-    boltz2_forward_from_trunk,
-    Boltz2Loss,
-    MultiSampleBoltz2Loss,
-)
+Supported inputs are protein chains of the 20 amino acids and X, with templates and
+unpaired MSAs. Other inputs, such as nucleic acids, ligands or paired MSAs, can be
+featurized from a boltz input with `mosaic.models.upstream.boltz2.features`."""
 
 from pathlib import Path
-from jaxtyping import Array, Float, PyTree
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-
 import numpy as np
-import gemmi
+from jaxtyping import Array, Float, PRNGKeyArray
+from jfold import pretrained
+from jfold.featurize.views import boltz2 as view
+from jfold.model import StructureModel
+from jfold.models import boltz2 as jboltz2
+from jfold.slots import Features as JFeatures
 
-from tempfile import NamedTemporaryFile
+from mosaic.cache import cache_dir, resolve_cache
+from mosaic.models.jfold_featurize import (
+    check_chains,
+    check_unpaired_msas,
+    jfold_system,
+)
+from mosaic.structure_prediction import (
+    ATOM37_NAMES,
+    Atom37,
+    DiffusionStructurePredictionModel,
+    TargetChain,
+    TokenInfo,
+    scatter_atom37,
+)
 
-def pad_atom_features(features: dict, pad_to: int):
-
-    n_atoms = features["atom_pad_mask"].shape[-1]
-    assert pad_to >= n_atoms
-
-    def pad(v):
-        pad_width = tuple((0, pad_to-n_atoms) if d == n_atoms else (0,0) for d in v.shape)
-        return jnp.pad(v, pad_width)
-
-    return jax.tree.map(pad, features)
-
-def _prefix():
-    return """version: 1
-sequences:"""
-
-
-def chain_yaml(chain_name: str, chain: TargetChain) -> str:
-    raw = f"""  - {chain.polymer_type.lower()}:
-        id: [{chain_name}]
-        sequence: {chain.sequence}"""
-    if not chain.use_msa:
-        raw += """
-        msa: empty"""
-
-    return raw
+DISTOGRAM_BINS = np.linspace(2.0, 22.0, 64)
+# Number of trunk passes for design and for `predict`, which matches upstream
+# `boltz predict --recycling_steps 3`.
+DESIGN_RECYCLING_STEPS = 1
+INFERENCE_RECYCLING_STEPS = 4
 
 
-def target_only_features(chains: list[TargetChain]):
-    yaml = "\n".join(
-        [_prefix()]
-        + [
-            chain_yaml(chain_id, c)
-            for chain_id, c in zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ", chains)
-        ]
-    )
+_ATOM37_CHARS = np.array(
+    [[ord(c) - 32 for c in name.ljust(4)] for name in ATOM37_NAMES]
+)
 
-    tf, template_yaml = build_template_yaml("ABCDEFGHIJKLMNOPQRSTUVWXYZ", chains)
-    if tf is not None:
-        yaml += template_yaml
-
-    features, writer = load_features_and_structure_writer(yaml)
-    if tf is not None: # make sure we actually got a template
-        assert np.sum(features["template_mask"]) > 0
-    return (features, writer)
+UPSTREAM = (
+    "mosaic.models.upstream.boltz2.features featurizes boltz's own input "
+    "(install mosaic[all])"
+)
 
 
+def target_only_features(chains: list[TargetChain], *, key: PRNGKeyArray):
+    """Featurize `chains`.
 
-def build_template_yaml(chain_names: str, chains: list[TargetChain]):
-    # boltz wants perfect .cifs :( 
-    templates = {
-        chain_id: c.template_chain
-        for chain_id, c in zip(chain_names, chains)
-        if c.template_chain != None
+    The MSA is one-hot encoded so a binder's soft sequence can be set. `key` randomly
+    rotates and translates each residue's reference conformer, as upstream does with
+    torch's global RNG."""
+    check_chains(chains, "Boltz-2", templates=True, upstream=UPSTREAM)
+    check_unpaired_msas(chains, "Boltz-2", upstream=UPSTREAM)
+    system = jfold_system(chains)
+    features = view.features(system, key=key)
+    features["msa"] = np.eye(view.NUM_TOKENS, dtype=np.float32)[features["msa"]]
+    return jax.tree.map(jnp.array, features)
+
+
+def set_binder_sequence(sequence: Float[Array, "N 20"], features: dict) -> dict:
+    """Set the residue type, MSA query row and profile of the binder to `sequence`.
+
+    The binder is the first `N` tokens and has no MSA."""
+    num_residues = sequence.shape[0]
+    tokens = jnp.pad(sequence, ((0, 0), (2, view.NUM_TOKENS - 22)))
+    num_rows = features["msa"].shape[0]
+    profile = (tokens / num_rows).at[:, view.GAP].set((num_rows - 1) / num_rows)
+    return features | {
+        "res_type": features["res_type"]
+        .astype(jnp.float32)
+        .at[:num_residues]
+        .set(tokens),
+        "msa": features["msa"].at[0, :num_residues].set(tokens),
+        "profile": features["profile"].at[:num_residues].set(profile),
     }
-    if len(templates) > 0:
-        st = gemmi.Structure()
-        model = gemmi.Model("0")
-        entities = []
-
-        for chain_id, chain in templates.items():
-            chain.name = chain_id
-            ent = gemmi.Entity(chain_id)
-            ent.entity_type = gemmi.EntityType.Polymer
-            ent.polymer_type = gemmi.PolymerType.PeptideL
-            ent.subchains = [chain_id]
-            ent.full_sequence = [r.name for r in chain]
-            entities.append(ent)
-            for r in chain:
-                r.subchain = chain_id
-            model.add_chain(chain)
-
-        st.add_model(model)
-        st.entities = gemmi.EntityList(entities)
-        st.assign_subchains()
-        st.setup_entities()
-        st.ensure_entities()
-        st.assign_label_seq_id()
-
-        tf = NamedTemporaryFile(suffix=".cif")
-
-        template_yaml = f"""
-        
-templates:
-  - cif: {tf.name}
-    chain_id: [{', '.join(k for k in templates)}]
-    template_id: [{', '.join(k for k in templates)}]
-"""
-        
-        st.setup_entities()
-        doc = st.make_mmcif_document()
-        doc.write_file(tf.name)
-        return tf, template_yaml
-    else:
-        return None, None
-
-def binder_features(binder_length, chains: list[TargetChain]):
-    return target_only_features([TargetChain(sequence = "X"* binder_length, use_msa=False)] + chains)
 
 
-class Boltz2(StructurePredictionModel):
-    model: eqx.Module
+def boltz2_atom37(features: dict, coords: Float[Array, "A 3"]):
+    """Scatter Boltz-2 atom coordinates of shape `[A, 3]` to atom37.
 
-    def __init__(self, cache_path: Path | None = None):
-        self.model = lb(cache_path) if cache_path is not None else lb()
-
-    @staticmethod
-    def target_only_features(chains: list[TargetChain]):
-        return target_only_features(chains)
-
-    @staticmethod
-    def binder_features(binder_length, chains: list[TargetChain]):
-        return binder_features(binder_length, chains)
-
-    def build_loss(self, *, loss, features, recycling_steps=1, sampling_steps=None):
-        return Boltz2Loss(
-            joltz2=self.model,
-            features=features,
-            recycling_steps=recycling_steps,
-            sampling_steps=sampling_steps if sampling_steps is not None else 25,
-            loss=loss,
-            deterministic=True,
-        )
-
-    def build_multisample_loss(self, *, loss, features, recycling_steps=1, num_samples: int = 4, sampling_steps=None, reduction=jnp.mean):
-        return MultiSampleBoltz2Loss(
-            joltz2=self.model,
-            features=features,
-            recycling_steps=recycling_steps,
-            sampling_steps=sampling_steps if sampling_steps is not None else 25,
-            loss=loss,
-            deterministic=True,
-            num_samples=num_samples,
-            reduction=reduction,
-        )
+    Keep the physical layout, including any placeholder side-chain atoms. For residue-tokenized
+    modified proteins, keep recognized names. The upstream writer preserves the CCD identity."""
+    atom_to_token = features["atom_to_token"].argmax(-1)
+    names = features["ref_atom_name_chars"].argmax(-1)
+    matches = (names[:, None, :] == _ATOM37_CHARS).all(-1)
+    protein = features["mol_type"] == 0
+    valid = (features["atom_pad_mask"] > 0) & protein[atom_to_token] & matches.any(-1)
+    slot = jnp.where(valid, matches.argmax(-1), -1)
+    return scatter_atom37(coords, atom_to_token, slot, features["mol_type"].shape[0])
 
 
-    @eqx.filter_jit
-    def model_output(
+class Boltz2(DiffusionStructurePredictionModel[dict]):
+    """Boltz-2 running on jfold."""
+
+    model: StructureModel
+    design_recycling_steps: int = eqx.field(static=True)
+    inference_recycling_steps: int = eqx.field(static=True)
+    backprop_all_passes: bool = eqx.field(static=True)
+    distogram_bins = DISTOGRAM_BINS
+
+    def __init__(
         self,
+        cache_path: Path | None = None,
         *,
-        PSSM: None | Float[Array, "N 20"] = None,
-        features: PyTree,
-        recycling_steps=1,
-        sampling_steps=None,
-        key,
+        model: StructureModel | None = None,
+        design_recycling_steps: int = DESIGN_RECYCLING_STEPS,
+        inference_recycling_steps: int = INFERENCE_RECYCLING_STEPS,
+        backprop_all_passes: bool = False,
     ):
-        if PSSM is not None:
-            features = set_binder_sequence(PSSM, features)
+        """Wrap `model`, or load the converted Boltz-2 checkpoint if it is None.
 
-        initial_embedding, trunk_state = boltz2_trunk(
-            self.model, features,
-            recycling_steps=recycling_steps,
-            deterministic=True,
-            key=key,
-        )
-        return boltz2_forward_from_trunk(
-            self.model, features, initial_embedding, trunk_state,
-            num_sampling_steps=sampling_steps if sampling_steps is not None else 25,
-            deterministic=True,
-            key=key,
-        )
+        On first use the torch checkpoint in `cache_path`, or mosaic's Boltz cache, is
+        converted and saved to mosaic's `jfold` cache."""
+        if model is None:
+            checkpoint = resolve_cache(cache_path, "boltz", "boltz2_conf.ckpt")
+            model = pretrained.load(
+                "boltz2", checkpoint_path=checkpoint, cache=cache_dir("jfold")
+            )
+        self.model = model
+        self.design_recycling_steps = design_recycling_steps
+        self.inference_recycling_steps = inference_recycling_steps
+        self.backprop_all_passes = backprop_all_passes
 
-    def predict(
-        self,
-        *,
-        PSSM: None | Float[Array, "N 20"] = None,
-        features: PyTree,
-        writer: any,
-        recycling_steps=1,
-        sampling_steps=None,
-        key,
+    def target_only_features(self, chains: list[TargetChain], *, key: PRNGKeyArray):
+        return target_only_features(chains, key=key)
+
+    def binder_features(
+        self, binder_length: int, chains: list[TargetChain], *, key: PRNGKeyArray
     ):
-        output = self.model_output(
-            PSSM=PSSM,
-            features=features,
-            recycling_steps=recycling_steps,
-            sampling_steps=sampling_steps,
-            key=key,
+        return self.target_only_features(
+            [TargetChain(sequence="X" * binder_length, use_msa=False)] + chains, key=key
         )
-        seq = PSSM if PSSM is not None else jnp.zeros((0, 20))
-        iptm = -IPTMLoss()(seq, output, key=jax.random.key(0))[0]
-        return StructurePrediction(st=writer(output.structure_coordinates), plddt=output.plddt, pae=output.pae, iptm=iptm, model_output=output)
+
+    def set_sequence(
+        self, features: dict, sequence: Float[Array, "N 20"], *, key: PRNGKeyArray
+    ) -> dict:
+        del key
+        return set_binder_sequence(sequence, features)
+
+    def jfold_features(self, features: dict) -> JFeatures:
+        return jboltz2.features(features)
+
+    def tokens(self, features: dict) -> TokenInfo:
+        return TokenInfo(
+            sequence=features["res_type"][:, 2:22],
+            asym_id=features["asym_id"],
+            residue_index=features["residue_index"] + 1,
+            mask=features["token_pad_mask"].astype(bool),
+        )
+
+    def atom37(self, features: dict, coords: Float[Array, "A 3"]) -> Atom37:
+        atom37_coords, atom37_mask = boltz2_atom37(features, coords)
+        return Atom37(coords=atom37_coords, mask=atom37_mask)
